@@ -490,6 +490,10 @@ def test_manual_passport_without_ai():
 
 
 def test_talent_pilot_submission_review_and_idempotent_xp():
+    import base64
+    from io import BytesIO
+    from pypdf import PdfWriter
+
     with TestClient(app) as customer, TestClient(app) as provider, TestClient(app) as outsider:
         create(customer, 'customer')
         team, *_ = create(provider, 'provider')
@@ -568,12 +572,29 @@ def test_talent_pilot_submission_review_and_idempotent_xp():
             {'metric_index':0,'measured_value':0,'basis':'simulated','evidence':'Симуляция проверки'},
             {'metric_index':1,'measured_value':9,'basis':'measured','evidence':'Подсчитано 9 строк'},
         ]}
+        earlier_bytes = 'Первая проверка синтетических данных'.encode()
+        earlier_file = {'name':'сверка.txt','media_type':'text/plain','synthetic_ack':True,
+                        'file_base64':base64.b64encode(earlier_bytes).decode()}
+        submission['measurements'][0]['attachment'] = earlier_file
         assert outsider.post(url+'/submit',json=submission,headers=H).status_code == 404
         assert customer.post(url+'/submit',json=submission,headers=H).status_code == 403
         assert provider.post(url+'/submit',json=submission | {'measurements':submission['measurements'][:1]},
                              headers=H).status_code == 422
+        bad_file = {**earlier_file,'name':'../сверка.txt'}
+        bad_results = [{**submission['measurements'][0],'attachment':bad_file},submission['measurements'][1]]
+        assert provider.post(url+'/submit',json={**submission,'measurements':bad_results},headers=H).status_code == 422
         first_submission = provider.post(url+'/submit',json=submission,headers=H).json()['pilot']['submissions'][0]
         assert provider.post(url+'/submit',json=submission,headers=H).json()['pilot']['submissions'][0]['id'] == first_submission['id']
+        earlier = first_submission['attachments'][0]
+        assert earlier['name'] == 'сверка.txt' and earlier['metric_index'] == 0
+        assert earlier_file['file_base64'] not in str(first_submission)
+        assert outsider.get(earlier['url']).status_code == 404
+        download = customer.get(earlier['url'])
+        assert download.content == earlier_bytes and 'attachment' in download.headers['content-disposition']
+        assert provider.get(earlier['url']).content == earlier_bytes
+        changed_file = {**earlier_file,'file_base64':base64.b64encode(b'changed').decode()}
+        mismatched = [{**submission['measurements'][0],'attachment':changed_file},submission['measurements'][1]]
+        assert provider.post(url+'/submit',json={**submission,'measurements':mismatched},headers=H).status_code == 409
         review = {'submission_id':first_submission['id'],'decision':'accept','comment':'Проверка','evidence_reviewed':True}
         assert customer.post(url+'/review',json=review,headers=H).status_code == 409
         assert provider.get('/api/me/xp').json()['total'] == 0
@@ -581,9 +602,19 @@ def test_talent_pilot_submission_review_and_idempotent_xp():
         assert changes.json()['pilot']['status'] == 'in_progress'
         assert start(waiting,waiting_version).status_code == 409
         submission['base_revision'] = 1
-        submission['measurements'][0].update(basis='measured',evidence='Сверка с 10 эталонными файлами')
+        writer = PdfWriter()
+        writer.add_blank_page(150,150)
+        pdf = BytesIO()
+        writer.write(pdf)
+        later_file = {'name':'сверка.pdf','media_type':'application/pdf','synthetic_ack':True,
+                      'file_base64':base64.b64encode(pdf.getvalue()).decode()}
+        submission['measurements'][0].update(basis='measured',evidence='Сверка с 10 эталонными файлами',attachment=later_file)
         submission['measurements'][1].update(measured_value=10,evidence='CSV содержит 10 строк')
         newest = provider.post(url+'/submit',json=submission,headers=H).json()['pilot']['submissions'][0]
+        latest_attachment = newest['attachments'][0]
+        assert latest_attachment['url'] != earlier['url']
+        assert customer.get(latest_attachment['url']).content == pdf.getvalue()
+        assert customer.get(earlier['url']).content == earlier_bytes
         assert customer.post(url+'/review',json=review,headers=H).status_code == 409
         review['submission_id'] = newest['id']
         assert provider.post(url+'/review',json=review,headers=H).status_code == 403
@@ -602,8 +633,14 @@ def test_talent_pilot_submission_review_and_idempotent_xp():
         assert sorted((event['kind'],event['points']) for event in xp['events']) == [
             ('kpi_confirmed',20),('pilot_accepted',30)
         ]
+        deal = customer.get('/api/deals').json()
+        completed = next(item for item in deal if item['status'] == 'accepted')
+        ranked = customer.get(f"/api/projects/{completed['project_id']}/matches").json()[0]
+        assert ranked['pilot_outcomes'] == {'accepted':1,'rejected':0}
+        assert round(ranked['criteria']['R'],2) == 66.67
         assert outsider.get('/api/me/xp').json()['total'] == 0
         assert start(waiting,waiting_version).status_code == 200
+        assert customer.get(latest_attachment['url'].replace(url,waiting+'/pilot')).status_code == 404
         assert provider.post(waiting+'/pilot/cancel',headers=H).json()['pilot']['status'] == 'cancelled'
         assert provider.get('/api/me/xp').json()['total'] == 50
 
@@ -715,3 +752,190 @@ def test_invoice_sandbox_review_export_and_temporary_handoff(monkeypatch, tmp_pa
         now = models.now()
         monkeypatch.setattr(models,'now',lambda:now+timedelta(hours=2))
         assert provider.get(page).status_code == 404
+
+
+def test_pdf_extraction_is_local_and_does_not_send_message(monkeypatch):
+    from io import BytesIO
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+    from app.services import chat_files
+
+    def fake_network(*args, **kwargs):
+        raise AssertionError('PDF extraction must not call Polza')
+
+    monkeypatch.setattr(chat_files,'recognize',fake_network)
+    writer = PdfWriter()
+    page = writer.add_blank_page(300,300)
+    name = NameObject
+    page[name('/Resources')] = DictionaryObject({name('/Font'):DictionaryObject({
+        name('/F1'):DictionaryObject({name('/Type'):name('/Font'),name('/Subtype'):name('/Type1'),
+                                      name('/BaseFont'):name('/Helvetica')}),
+    })})
+    contents = DecodedStreamObject()
+    contents.set_data(b'BT /F1 14 Tf 10 250 Td (Synthetic invoice PDF-001) Tj ET')
+    page[name('/Contents')] = contents
+    output = BytesIO()
+    writer.write(output)
+    blank = PdfWriter()
+    blank.add_blank_page(300,300)
+    scan = BytesIO()
+    blank.write(scan)
+    with TestClient(app) as owner, TestClient(app) as outsider:
+        user, *_ = create(owner,'customer')
+        create(outsider,'customer')
+        cid = owner.post('/api/chats',headers=H).json()['id']
+        endpoint = f'/api/chats/{cid}/extract-text'
+        headers = {**H,'Content-Type':'application/pdf'}
+        assert outsider.post(endpoint,content=output.getvalue(),headers=headers).status_code == 404
+        assert owner.post(endpoint,content=output.getvalue(),headers={**headers,'Content-Type':'image/gif'}).status_code == 415
+        result = owner.post(endpoint,content=output.getvalue(),headers=headers)
+        assert result.status_code == 200,result.text
+        assert result.json() == {'text':'Synthetic invoice PDF-001','truncated':False,'pages_without_text':False}
+        assert owner.post(endpoint,content=scan.getvalue(),headers=headers).status_code == 422
+        assert owner.post(endpoint,content=b'a'*(5*1024*1024+1),headers=headers).status_code == 413
+        assert owner.get(f'/api/chats/{cid}/messages').json()['messages'] == []
+        with SessionLocal() as db:
+            assert db.scalar(select(AIUsage).where(AIUsage.user_id == user['id'])) is None
+
+
+def test_photo_and_voice_preview_share_quota_without_sending(monkeypatch):
+    import base64
+    import io
+    import json
+    import wave
+    import httpx
+    from PIL import Image
+    from app.services import chat_files
+
+    monkeypatch.setattr(config,'AI_DAILY_CALL_LIMIT',3)
+    monkeypatch.setattr(config,'POLZA_API_KEY','synthetic-test-key')
+    monkeypatch.setattr(config,'AI_SYNTHETIC_ONLY_ACK',True)
+    picture = io.BytesIO()
+    Image.new('RGB',(16,16),'white').save(picture,format='PNG')
+    audio = io.BytesIO()
+    with wave.open(audio,'wb') as writer:
+        writer.setparams((1,2,16000,0,'NONE','not compressed'))
+        writer.writeframes(b'\x00\x00'*8000)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.headers['Authorization'] == 'Bearer synthetic-test-key'
+        if request.url.path.endswith('/chat/completions'):
+            body = json.loads(request.content)
+            assert body['model'] == config.POLZA_OCR_MODEL
+            image_url = body['messages'][1]['content'][0]['image_url']['url']
+            assert image_url.startswith('data:image/jpeg;base64,')
+            assert base64.b64decode(image_url.split(',',1)[1]).startswith(b'\xff\xd8')
+            return httpx.Response(200,json={'choices':[{'finish_reason':'stop','message':{'content':'Synthetic OCR'}}]})
+        assert request.url.path.endswith('/audio/transcriptions')
+        assert b'recording.wav' in request.content and config.POLZA_TRANSCRIPTION_MODEL.encode() in request.content
+        assert b'WAVE' in request.content
+        return httpx.Response(200,json={'text':'Synthetic voice transcription'})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(chat_files.httpx,'AsyncClient',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    with TestClient(app) as client:
+        user, *_ = create(client,'customer')
+        cid = client.post('/api/chats',headers=H).json()['id']
+        endpoint = f'/api/chats/{cid}/extract-text'
+        photo_headers = {**H,'Content-Type':'image/png'}
+        voice_headers = {**H,'Content-Type':'audio/wav','X-BizIT-Media-Consent':'synthetic'}
+        assert client.post(endpoint,content=picture.getvalue(),headers=photo_headers).status_code == 403
+        assert client.post(endpoint,content=b'fake WAV',headers=voice_headers).status_code == 422
+        monkeypatch.setattr(config,'BIZIT_LOCAL_DEMO',True)
+        assert client.post(endpoint,content=audio.getvalue(),headers=voice_headers).status_code == 503
+        monkeypatch.setattr(config,'BIZIT_LOCAL_DEMO',False)
+        assert calls == []
+        photo = client.post(endpoint,content=picture.getvalue(),headers={**photo_headers,'X-BizIT-Media-Consent':'synthetic'})
+        assert photo.json()['text'] == 'Synthetic OCR'
+        voice = client.post(endpoint,content=audio.getvalue(),headers=voice_headers)
+        assert voice.json()['text'] == 'Synthetic voice transcription'
+        assert client.get(f'/api/chats/{cid}/messages').json()['messages'] == []
+
+        async def answer(kind,context,history,text):
+            assert text == 'Edited synthetic transcription'
+            return AIResponse(reply='Получено'),{}
+
+        monkeypatch.setattr(llm,'respond',answer)
+        assert client.post(f'/api/chats/{cid}/messages',json={'text':'Edited synthetic transcription'},headers=H).status_code == 200
+        assert client.post(endpoint,content=audio.getvalue(),headers=voice_headers).status_code == 429
+        assert len(calls) == 2
+        assert client.get(f'/api/chats/{cid}/messages').json()['messages'][0]['text'] == 'Edited synthetic transcription'
+        with SessionLocal() as db:
+            assert {item.model for item in db.scalars(select(AIUsage).where(AIUsage.user_id == user['id']))} == {
+                config.POLZA_OCR_MODEL,config.POLZA_TRANSCRIPTION_MODEL,config.POLZA_MODEL,
+            }
+
+
+def test_private_evidence_review_changes_only_relevant_matching(monkeypatch):
+    import base64
+
+    with (TestClient(app) as provider, TestClient(app) as customer,
+          TestClient(app) as reviewer, TestClient(app) as other):
+        team,team_email,_ = create(provider,'provider')
+        create(customer,'customer')
+        _,reviewer_email,_ = create(reviewer,'customer')
+        create(other,'provider')
+        reserved = 'reserved-reviewer@example.test'
+        monkeypatch.setattr(config,'EVIDENCE_REVIEWER_EMAILS',frozenset({team_email,reviewer_email,reserved}))
+        registration = other.post('/api/auth/register',json={
+            'email':reserved,'name':'Attempt','password':'synthetic-password',
+        },headers=H)
+        assert registration.status_code == 409
+        profile = {'company':'Demo CSV','skills':['CSV','OCR'],'industries':['trade'],
+                   'price_min_rub':1000,'available_days':0,'delivery_days':5}
+        assert provider.put('/api/me/provider-profile',json=profile,headers=H).status_code == 200
+        assert provider.put('/api/me/provider-profile',json={**profile,'verified_skill_evidence':{'csv':4}},headers=H).status_code == 422
+        assert reviewer.get('/api/me').json()['can_review_evidence'] is True
+        assert other.get('/api/review/evidence').status_code == 403
+        assert customer.get('/api/me/evidence').status_code == 403
+
+        def match_url(skill):
+            cid = customer.post('/api/chats',headers=H).json()['id']
+            project = customer.put(f'/api/chats/{cid}/passport',json={
+                'industry':'trade','process':'documents','pain':'manual','goal':'speed',
+                'kpi':['1 minute'],'skills':[skill],'budget_rub':5000,'deadline_days':14,
+            },headers=H).json()
+            url = f"/api/projects/{project['id']}"
+            assert customer.post(url+'/confirm',headers=H).status_code == 200
+            return url+'/matches'
+
+        csv_matches, ocr_matches = match_url('CSV'), match_url('OCR')
+        content = 'Синтетический протокол: сравнили 10 строк CSV, ошибок 0.'.encode()
+        body = {'request_id':str(uuid4()),'title':'Проверка экспорта','skill':'csv','kind':'case',
+                'description':'Результаты сверки','media_type':'text/plain','synthetic_ack':True,
+                'file_base64':base64.b64encode(content).decode('ascii')}
+        assert provider.post('/api/me/evidence',json={**body,'synthetic_ack':False},headers=H).status_code == 422
+        assert provider.post('/api/me/evidence',json={**body,'media_type':'application/pdf'},headers=H).status_code == 422
+        response = provider.post('/api/me/evidence',json=body,headers=H)
+        assert response.status_code == 201,response.text
+        item = response.json()
+        assert provider.post('/api/me/evidence',json=body,headers=H).json() == item
+        assert provider.post('/api/me/evidence',json={**body,'title':'Подмена'},headers=H).status_code == 409
+        assert item['status'] == 'pending' and item['level'] is None
+        file_url = f"/api/evidence/{item['id']}/file"
+        review_url = f"/api/review/evidence/{item['id']}"
+        assert customer.get(file_url).status_code == 404
+        assert other.get(file_url).status_code == 404
+        download = reviewer.get(file_url)
+        assert download.content == content
+        assert 'attachment' in download.headers['content-disposition']
+        assert reviewer.get('/api/review/evidence').json()['items'][0]['id'] == item['id']
+        assert provider.get('/api/review/evidence').json()['items'] == []
+        assert provider.post(review_url,json={'outcome':'verified','note':'Own material'},headers=H).status_code == 403
+        initial_result = customer.get(csv_matches).json()[0]
+        assert initial_result['criteria']['E'] is None
+        decision = {'outcome':'verified','note':'Сопоставлены 10 эталонных строк'}
+        assert reviewer.post(review_url,json=decision,headers=H).json()['level'] == 4
+        assert reviewer.post(review_url,json=decision,headers=H).status_code == 200
+        assert reviewer.post(review_url,json={**decision,'outcome':'rejected'},headers=H).status_code == 409
+        assert provider.get('/api/me/evidence').json()[0]['level'] == 4
+        assert reviewer.get('/api/review/evidence').json()['items'] == []
+        scored = customer.get(csv_matches).json()[0]
+        assert scored['id'] == team['id']
+        assert scored['criteria']['E'] == 100
+        assert scored['score'] > initial_result['score']
+        assert scored['evidence_levels'] == {'csv':4}
+        assert item['title'] not in str(scored)
+        assert customer.get(ocr_matches).json()[0]['criteria']['E'] is None

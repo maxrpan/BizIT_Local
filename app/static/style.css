@@ -13,3 +13,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible {outline:2px so
 .entry-list:empty {display:none}
 .entry-list fieldset {min-width:0;margin:0}
 .entry-list .facts {grid-template-columns:1fr}
+.attachment-tools [hidden] {display:none}
+.attachment-tools p {margin:0}
+.attachment-tools p:empty {display:none}
+.attachment-tools textarea {min-height:120px}

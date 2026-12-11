@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from hashlib import sha256
 import json
 from secrets import token_urlsafe
 from uuid import uuid4
@@ -10,6 +11,8 @@ from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select, update, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
@@ -17,9 +20,10 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from app import config, models as m, schemas as s
 from app.db import Base, SessionLocal, engine, get_db
-from app.services import assessment, auth, context, deals as deal_policy, llm, matching, pilots, registry
+from app.services import assessment, auth, chat_files, context, deals as deal_policy, llm, matching, pilots, private_files, registry
 from app.services.auth import COOKIE, digest, get_user
 from app.sandbox import router as sandbox_router
+from app import evidence
 
 @asynccontextmanager
 async def lifespan(app):
@@ -31,6 +35,7 @@ app=FastAPI(title='BizIT starter',lifespan=lifespan, docs_url='/docs' if config.
 static=Path(__file__).parent/'static'
 app.mount('/static',StaticFiles(directory=static),name='static')
 app.include_router(sandbox_router)
+app.include_router(evidence.router)
 ph=PasswordHasher()
 DUMMY_PASSWORD_HASH = ph.hash(token_urlsafe(32))
 log=logging.getLogger('uvicorn.error')
@@ -71,7 +76,8 @@ def public_user(u, db):
         business = db.get(m.BusinessProfile, u.id)
         if business:
             profile = {'company': business.company, 'industry': business.industry}
-    result = {'id':u.id,'name':u.name,'email':u.email,'role':u.role,'profile':profile}
+    result = {'id':u.id,'name':u.name,'email':u.email,'role':u.role,'profile':profile,
+              'can_review_evidence':evidence.can_review(u)}
     if u.role == 'provider':
         result['profile_completeness'] = assessment.provider_completeness(profile)
     return result
@@ -89,7 +95,10 @@ def register(body:s.Register,request:Request,response:Response,db:DBSession=Depe
     auth.limit_attempts(request.client.host if request.client else '', 'register')
     if not body.name.strip():
         raise HTTPException(422, 'Введите имя')
-    u=m.User(name=body.name.strip(),email=body.email.casefold().strip(),password_hash=ph.hash(body.password),profile={})
+    email = body.email.casefold().strip()
+    if email in config.EVIDENCE_REVIEWER_EMAILS:
+        raise HTTPException(409,'Этот адрес зарезервирован')
+    u=m.User(name=body.name.strip(),email=email,password_hash=ph.hash(body.password),profile={})
     db.add(u)
     try: db.flush(); return login_session(u,request,response,db)
     except IntegrityError: db.rollback(); raise HTTPException(409,'Аккаунт уже существует')
@@ -186,6 +195,86 @@ def messages(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
     msgs=db.scalars(select(m.Message).where(m.Message.chat_id==cid).order_by(m.Message.created_at,m.Message.id)).all()
     return {'chat':chat_out(c),'messages':[{'id':x.id,'role':x.role,'text':x.text,'mine':x.author_id==u.id,'created_at':x.created_at.isoformat()+'Z'} for x in msgs]}
+
+def require_ai_configuration():
+    try:
+        llm.require_configuration()
+    except llm.LLMError as error:
+        raise HTTPException(503,str(error)) from error
+
+def lock_ai_quota(db,user,chat):
+    # Serialize reservations across the account's chats and attachment tools.
+    db.execute(update(m.User).where(m.User.id == user.id).values(name=m.User.name))
+    db.refresh(user)
+    db.refresh(chat)
+    if chat.kind not in visible_chat_kinds(user.role):
+        raise HTTPException(404,'Чат не найден')
+    count = db.scalar(select(func.count()).select_from(m.AIUsage).where(
+        m.AIUsage.user_id == user.id,m.AIUsage.created_at >= m.now()-timedelta(days=1),
+    ))
+    if count >= config.AI_DAILY_CALL_LIMIT:
+        raise HTTPException(429,'Достигнут лимит AI-запросов за последние 24 часа')
+
+def reserve_ai_call(db,user,model):
+    usage = m.AIUsage(user_id=user.id,model=model,status='pending')
+    db.add(usage)
+    db.commit()
+    return usage
+
+def record_ai_usage(usage,stats):
+    usage.status = 'ok'
+    for key in ('prompt_tokens','completion_tokens'):
+        value = stats.get(key)
+        setattr(usage,key,value if type(value) is int and 0 <= value <= 2147483647 else None)
+
+async def read_attachment(request,limit):
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data)+len(chunk) > limit:
+            raise HTTPException(413,'Размер файла превышает лимит')
+        data.extend(chunk)
+    if not data:
+        raise HTTPException(422,'Выберите непустой файл')
+    return bytes(data)
+
+@app.post('/api/chats/{cid}/extract-text')
+async def extract_chat_text(cid:str,request:Request,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    chat = member(db,u,cid)
+    if chat.owner_id != u.id or chat.kind not in ('diagnostic','scoring'):
+        raise HTTPException(404,'AI-чат не найден')
+    mime = request.headers.get('content-type','').split(';',1)[0].strip().lower()
+    if mime not in chat_files.FORMATS:
+        raise HTTPException(415,'Поддерживаются PDF, JPEG, PNG и WAV')
+    kind,limit = chat_files.FORMATS[mime]
+    if kind != 'pdf':
+        if request.headers.get('x-bizit-media-consent') != 'synthetic':
+            raise HTTPException(403,'Подтвердите отправку синтетических данных в Polza')
+        require_ai_configuration()
+    data = await read_attachment(request,limit)
+    try:
+        if kind == 'pdf':
+            return await run_in_threadpool(chat_files.read_pdf,data)
+        prepared = await (
+            run_in_threadpool(chat_files.prepare_photo,data,mime) if kind == 'photo'
+            else run_in_threadpool(chat_files.prepare_audio,data)
+        )
+    except chat_files.AttachmentError as error:
+        raise HTTPException(422,str(error)) from error
+    lock_ai_quota(db,u,chat)
+    model = chat_files.upstream_model(kind)
+    usage = reserve_ai_call(db,u,model)
+    try:
+        result,stats = await chat_files.recognize(kind,prepared,model)
+    except chat_files.AttachmentError as error:
+        usage.status = 'error'
+        db.commit()
+        raise HTTPException(503,str(error)) from error
+    record_ai_usage(usage,stats)
+    db.commit()
+    if not result['text'] or result['text'] == '[НЕТ ТЕКСТА]':
+        raise HTTPException(422,'Распознаваемый текст не найден')
+    return result
+
 @app.post('/api/chats/{cid}/messages')
 async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
@@ -193,36 +282,21 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     if c.kind=='project':
         db.add(m.Message(chat_id=cid,author_id=u.id,role='user',text=body.text)); db.commit(); return {'ok':True}
     if c.owner_id!=u.id: raise HTTPException(403,'Недоступно')
-    try:
-        llm.require_configuration()
-    except llm.LLMError as error:
-        raise HTTPException(503, str(error)) from error
-    # Serialize reservations for this account, then release the lock before calling Polza.
-    db.execute(update(m.User).where(m.User.id == u.id).values(name=m.User.name))
-    db.refresh(u)
-    db.refresh(c)
-    if c.kind not in visible_chat_kinds(u.role):
-        raise HTTPException(404, 'Чат не найден')
+    require_ai_configuration()
+    lock_ai_quota(db,u,c)
     project = db.scalar(select(m.Project).where(m.Project.chat_id == cid))
-    count = db.scalar(select(func.count()).select_from(m.AIUsage).where(
-        m.AIUsage.user_id == u.id, m.AIUsage.created_at >= m.now() - timedelta(days=1)
-    ))
-    if count >= config.AI_DAILY_CALL_LIMIT:
-        raise HTTPException(429, 'Достигнут лимит AI-запросов за последние 24 часа')
     recent = select(m.Message).where(m.Message.chat_id == cid).order_by(
         m.Message.created_at.desc(), m.Message.id.desc()
     )
     old=db.scalars(recent.limit(8)).all()
     history=[{'role':x.role,'content':x.text} for x in reversed(old)]
-    usage=m.AIUsage(user_id=u.id,model=config.POLZA_MODEL,status='pending'); db.add(usage); db.commit()
+    usage=reserve_ai_call(db,u,config.POLZA_MODEL)
     prompt_context = context.build_context(c.kind, c.context, project)
     last_message_id = old[0].id if old else None
     try: answer,stats=await llm.respond(c.kind,prompt_context,history,body.text)
     except llm.LLMError as e:
         usage.status='error'; db.commit(); raise HTTPException(503,str(e))
-    usage.status='ok'
-    for key in ('prompt_tokens','completion_tokens'):
-        v=stats.get(key); setattr(usage,key,v if isinstance(v,int) and 0<=v<=2147483647 else None)
+    record_ai_usage(usage,stats)
     # Serialize AI commits for this chat and re-read state after the external call.
     lock_chat(db, cid)
     db.refresh(c)
@@ -369,6 +443,7 @@ def opportunities(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     if u.role != 'provider':
         raise HTTPException(403,'Выберите роль исполнителя')
     profile = dict(u.profile,id=u.id,name=u.name)
+    evidence.scoring_inputs(db,[profile])
     active = {deal.project_id: deal.status for deal in db.scalars(
         select(m.Deal).where(m.Deal.provider_id == u.id, m.Deal.status.not_in(('cancelled','declined')))
     )}
@@ -396,6 +471,7 @@ def evaluate_matches(db, p, priority):
         db.scalars(select(m.User).where(m.User.role=='provider',m.User.id!=p.owner_id).order_by(m.User.id))
         if user.profile
     ]
+    evidence.scoring_inputs(db,profiles)
     return matching.evaluate(p.passport, profiles, priority), profiles
 
 def match_view(db, p, outcome):
@@ -657,6 +733,14 @@ def pilot_out(db,deal,pilot,user):
             ))
         return state
     version = db.get(m.DealVersion,(deal.id,pilot.terms_version))
+    attachments = {}
+    rows = db.scalars(select(m.PilotEvidenceAttachment).join(m.PilotSubmission)
+                      .where(m.PilotSubmission.pilot_id == pilot.id).order_by(m.PilotEvidenceAttachment.metric_index))
+    for row in rows:
+        attachments.setdefault(row.submission_id,[]).append({
+            'metric_index':row.metric_index,'name':row.name,'media_type':row.media_type,'size':row.size,
+            'url':f'/api/chats/{deal.chat_id}/pilot/submissions/{row.submission_id}/evidence/{row.metric_index}',
+        })
     state['pilot'] = {
         'id':pilot.id,'status':pilot.status,'talent':pilot.talent,'terms_version':pilot.terms_version,
         'terms':version.content,
@@ -666,6 +750,7 @@ def pilot_out(db,deal,pilot,user):
             'id':submission.id,'revision':submission.revision,'summary':submission.summary,
             'results':submission.results,'review':submission.review,
             'eligible_for_acceptance':pilots.can_accept(submission.results),
+            'attachments':attachments.get(submission.id,[]),
         } for submission in pilot_submissions(db,pilot)],
     }
     return state
@@ -725,11 +810,43 @@ def require_pilot(db,deal):
     return pilot
 
 
+PILOT_ATTACHMENT_LIMIT = 5 * 1024 * 1024
+PILOT_BODY_LIMIT = 4 * ((PILOT_ATTACHMENT_LIMIT+2)//3) + 32 * 1024
+
+def decode_pilot_attachments(measurements):
+    files = []
+    total = 0
+    for measurement in measurements:
+        attachment = measurement.attachment
+        if attachment is None:
+            continue
+        if any(ord(char)<32 or char in '/\\' for char in attachment.name):
+            raise HTTPException(422,'Недопустимое имя файла доказательства')
+        contents = private_files.decode_file(attachment.file_base64,attachment.media_type)
+        total += len(contents)
+        if total > PILOT_ATTACHMENT_LIMIT:
+            raise HTTPException(413,'На одну сдачу можно приложить до 5 МиБ')
+        files.append(m.PilotEvidenceAttachment(
+            metric_index=measurement.metric_index,name=attachment.name,media_type=attachment.media_type,
+            size=len(contents),checksum=sha256(contents).hexdigest(),contents=contents,
+        ))
+    return files
+
+def attachment_signature(files):
+    return sorted((file.metric_index,file.name,file.media_type,file.checksum) for file in files)
+
 @app.post('/api/chats/{cid}/pilot/submit')
-def submit_pilot(cid:str,body:s.PilotSubmission,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    deal = chat_deal(db,u,cid,write=True)
+async def submit_pilot(cid:str,request:Request,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid)
     if deal.provider_id != u.id:
         raise HTTPException(403,'Результат сдаёт исполнитель')
+    raw = await private_files.bounded_json_body(request,PILOT_BODY_LIMIT)
+    try:
+        body = s.PilotSubmission.model_validate_json(raw)
+    except ValidationError as error:
+        raise HTTPException(422,'Проверьте значения KPI и параметры вложений') from error
+    files = decode_pilot_attachments(body.measurements)
+    deal = chat_deal(db,u,cid,write=True)
     pilot = require_pilot(db,deal)
     terms = db.get(m.DealVersion,(deal.id,pilot.terms_version)).content
     try:
@@ -741,15 +858,36 @@ def submit_pilot(cid:str,body:s.PilotSubmission,u:m.User=Depends(get_user),db:DB
     revision = current.revision if current else 0
     if (pilot.status == 'review' and current and revision == body.base_revision+1
             and current.summary == body.summary and current.results == results):
-        return pilot_out(db,deal,pilot,u)
+        previous = db.scalars(select(m.PilotEvidenceAttachment).where(
+            m.PilotEvidenceAttachment.submission_id == current.id
+        ))
+        if attachment_signature(previous) == attachment_signature(files):
+            return pilot_out(db,deal,pilot,u)
     if pilot.status != 'in_progress' or revision != body.base_revision:
         raise HTTPException(409,'Результат уже обновился. Откройте актуальный пилот')
     if m.now() > pilot.due_at:
         raise HTTPException(409,'Срок сдачи пилота истёк')
-    db.add(m.PilotSubmission(pilot_id=pilot.id,revision=revision+1,summary=body.summary,results=results))
+    submission = m.PilotSubmission(pilot_id=pilot.id,revision=revision+1,summary=body.summary,results=results)
+    db.add(submission)
+    db.flush()
+    for file in files:
+        file.submission_id = submission.id
+    db.add_all(files)
     deal.status = pilot.status = 'review'
     db.commit()
     return pilot_out(db,deal,pilot,u)
+
+@app.get('/api/chats/{cid}/pilot/submissions/{submission_id}/evidence/{metric_index}')
+def pilot_attachment(cid:str,submission_id:str,metric_index:int,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid)
+    pilot = require_pilot(db,deal)
+    submission = db.get(m.PilotSubmission,submission_id)
+    if not submission or submission.pilot_id != pilot.id:
+        raise HTTPException(404,'Файл доказательства не найден')
+    evidence_file = db.get(m.PilotEvidenceAttachment,(submission_id,metric_index))
+    if not evidence_file:
+        raise HTTPException(404,'Файл доказательства не найден')
+    return private_files.download_file(evidence_file.contents,evidence_file.media_type,f'pilot-kpi-{metric_index+1}')
 
 
 def release_talent_slot(db,deal,pilot):

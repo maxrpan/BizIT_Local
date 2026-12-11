@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, ForeignKeyConstraint, JSON, UniqueConstraint
+from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, ForeignKeyConstraint, JSON, LargeBinary, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
@@ -149,6 +149,17 @@ class PilotSubmission(Base):
     submitted_at: Mapped[datetime] = mapped_column(DateTime,default=now)
 
 
+class PilotEvidenceAttachment(Base):
+    __tablename__ = 'pilot_evidence_attachments'
+    submission_id: Mapped[str] = mapped_column(ForeignKey('pilot_submissions.id',ondelete='CASCADE'),primary_key=True)
+    metric_index: Mapped[int] = mapped_column(Integer,primary_key=True)
+    name: Mapped[str] = mapped_column(String(160))
+    media_type: Mapped[str] = mapped_column(String(35))
+    size: Mapped[int] = mapped_column(Integer)
+    checksum: Mapped[str] = mapped_column(String(64))
+    contents: Mapped[bytes] = mapped_column(LargeBinary,deferred=True)
+
+
 class XPEvent(Base):
     __tablename__ = 'xp_events'
     pilot_id: Mapped[str] = mapped_column(ForeignKey('pilots.id',ondelete='CASCADE'),primary_key=True)
@@ -204,6 +215,28 @@ class SandboxFeedback(Base):
     author_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
     text: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+
+
+class ProviderEvidence(Base):
+    __tablename__ = 'provider_evidence'
+    id: Mapped[str] = mapped_column(String(36),primary_key=True)
+    provider_id: Mapped[str] = mapped_column(ForeignKey('users.id',ondelete='CASCADE'),index=True)
+    title: Mapped[str] = mapped_column(String(160))
+    skill: Mapped[str] = mapped_column(String(160))
+    kind: Mapped[str] = mapped_column(String(20))
+    description: Mapped[str] = mapped_column(Text)
+    media_type: Mapped[str] = mapped_column(String(35))
+    file_data: Mapped[bytes] = mapped_column(LargeBinary,deferred=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+
+
+class EvidenceReview(Base):
+    __tablename__ = 'evidence_reviews'
+    evidence_id: Mapped[str] = mapped_column(ForeignKey('provider_evidence.id',ondelete='CASCADE'),primary_key=True)
+    reviewer_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    outcome: Mapped[str] = mapped_column(String(20))
+    note: Mapped[str] = mapped_column(Text)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime,default=now)
 
 
 class AIUsage(Base):

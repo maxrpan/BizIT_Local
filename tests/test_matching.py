@@ -55,3 +55,33 @@ def test_rank_priorities_and_unknown_verification():
         assert sum(WEIGHTS[priority].values()) == 100
     extra = [cheap | {'id':str(index)} for index in range(4)]
     assert len(evaluate(PASSPORT,extra)['top']) == 3
+
+
+@pytest.mark.parametrize('skill', [
+    'CSV','OCR','EDI','WMS','ERP','BI','1С','ECM','RPA','SQL',
+])
+def test_rank_against_synthetic_relevance_labels(skill):
+    from math import log2
+
+    from app.services.matching import tag
+
+    passport = {'skills':[skill],'industry':'trade','budget_rub':100000,'deadline_days':14}
+    base = PROFILE | {'competencies':[],'skills':[skill],'industries':['trade']}
+    unrelated = 'etl' if tag(skill) != 'etl' else 'crm'
+    profiles = [
+        base | {'id':'01-claim','verified_skill_evidence':{unrelated:4}},
+        base | {'id':'02-verified-demo','verified_skill_evidence':{tag(skill):3}},
+        base | {'id':'03-verified-case','verified_skill_evidence':{tag(skill):4},
+                'reviewed_pilot_outcomes':{'accepted':2}},
+        base | {'id':'04-budget-fail','price_min_rub':100001},
+    ]
+    labels = {'03-verified-case':3,'02-verified-demo':2,'01-claim':1,'04-budget-fail':0}
+    top = evaluate(passport,profiles,'experience')['top']
+    grades = [labels[item['id']] for item in top]
+
+    def dcg(values):
+        return sum((2**grade-1)/log2(index+2) for index,grade in enumerate(values))
+
+    assert sum(grade>0 for grade in grades)/3 == 1
+    assert dcg(grades)/dcg(sorted(labels.values(),reverse=True)[:3]) == 1
+    assert top[-1]['criteria']['E'] is None
