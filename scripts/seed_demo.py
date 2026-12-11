@@ -45,7 +45,7 @@ def seed():
             ('autoflow',90000,'company','Flow Docs',3),
             ('neurostart',0,'talent','DocFlow PoC',5),
         ]:
-            users[slug].profile=ProviderProfile(company=users[slug].name, kind=kind, skills=['OCR','1C'], industries=['Торговля'], products=[product+' (синтетический)'], evidence=['Учебные демонстрационные сведения, не проверены'], limitations='Тестовые данные; интеграция не проверена', price_min_rub=price, available_days=days, free_poc=kind=='talent').model_dump()
+            users[slug].profile=ProviderProfile(company=users[slug].name, kind=kind, skills=['OCR','1C'], industries=['Торговля'], products=[product+' (синтетический)'], evidence=['Учебные демонстрационные сведения, не проверены'], limitations='Тестовые данные; интеграция не проверена', price_min_rub=price, available_days=days, delivery_days=5, free_poc=kind=='talent').model_dump()
         for budget in (150000,0):
             p=Passport(industry='Торговля',process='Ручной перенос накладных в 1С',pain='300 накладных в день, по 4 минуты',baseline='20 человеко-часов в день',goal='Сократить время обработки до 1 минуты',kpi=['≤ 60 секунд на документ с проверкой','≥ 98% точности ключевых полей'],data='Синтетические тексты накладных',constraints='Только тестовые данные, без промышленной интеграции',budget_rub=budget,deadline_days=14,skills=['OCR','1C'],hypotheses=['Распознавание полей с ручной проверкой'],route='adapt').model_dump()
             c=m.Chat(owner_id=users['customer'].id,kind='diagnostic',title=f'Демо: накладные · {budget} ₽',context={'passport':p});db.add(c);db.flush()

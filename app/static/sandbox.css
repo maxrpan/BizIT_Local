@@ -1,0 +1,13 @@
+.sandbox{width:min(820px,100%);margin:0 auto;padding:24px;min-width:0}
+.sandbox #sandbox-content{display:grid;gap:16px}
+.sandbox #sandbox-error{color:#982f32}
+.sandbox #sandbox-error:empty{display:none}
+.sandbox p{margin:0;overflow-wrap:anywhere}
+.sandbox a{color:var(--green)}
+.sandbox input[type=file]{padding:6px}
+.sandbox .demo-text{min-height:180px;font-family:monospace}
+.sandbox fieldset{margin:0;min-width:0}
+.sandbox details summary{cursor:pointer}
+.sandbox .row{align-items:center}
+.sandbox .link-text{word-break:break-all}
+@media(max-width:500px){.sandbox{padding:16px}}

@@ -1,12 +1,13 @@
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from hashlib import sha256
+import json
 from secrets import token_urlsafe
 from uuid import uuid4
 from time import perf_counter
 import logging
 from pathlib import Path
-from fastapi import FastAPI, Depends, HTTPException, Request, Response
+from typing import Literal
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, update, func, or_
@@ -15,24 +16,32 @@ from sqlalchemy.orm import Session as DBSession
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from app import config, models as m, schemas as s
-from app.db import Base, engine, get_db
-from app.services import context, llm, matching
+from app.db import Base, SessionLocal, engine, get_db
+from app.services import assessment, auth, context, deals as deal_policy, llm, matching, pilots, registry
+from app.services.auth import COOKIE, digest, get_user
+from app.sandbox import router as sandbox_router
 
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine) # starter only; replace with Alembic before production
+    with SessionLocal() as db:
+        registry.import_catalog(db)
     yield
 app=FastAPI(title='BizIT starter',lifespan=lifespan, docs_url='/docs' if config.APP_ENV=='development' else None, redoc_url=None, openapi_url='/openapi.json' if config.APP_ENV=='development' else None)
 static=Path(__file__).parent/'static'
 app.mount('/static',StaticFiles(directory=static),name='static')
+app.include_router(sandbox_router)
 ph=PasswordHasher()
-COOKIE='bizit_session'
+DUMMY_PASSWORD_HASH = ph.hash(token_urlsafe(32))
 log=logging.getLogger('uvicorn.error')
-def digest(t): return sha256(t.encode()).hexdigest()
 @app.middleware('http')
 async def safety(request,call_next):
-    if request.url.path.startswith('/api/') and request.method not in ('GET','HEAD','OPTIONS') and request.headers.get('x-bizit-request')!='1':
-        return JSONResponse({'detail':'Required same-origin request header'},status_code=403)
+    if request.url.path.startswith('/api/') and request.method not in ('GET','HEAD','OPTIONS'):
+        origin = request.headers.get('origin')
+        if request.headers.get('x-bizit-request') != '1' or (
+            origin is not None and origin != str(request.base_url).rstrip('/')
+        ):
+            return JSONResponse({'detail':'Запрос отклонён. Откройте BizIT в той же вкладке.'},status_code=403)
     rid=uuid4().hex; started=perf_counter()
     try:
         r=await call_next(request)
@@ -53,15 +62,19 @@ async def safety(request,call_next):
 @app.get('/')
 def index(): return FileResponse(static/'index.html')
 @app.get('/api/health')
-def health(): return {'status':'ok','ai_configured':bool(not config.BIZIT_LOCAL_DEMO and config.POLZA_API_KEY and config.AI_SYNTHETIC_ONLY_ACK),'model':config.POLZA_MODEL,'stage':'starter','local_demo':config.BIZIT_LOCAL_DEMO}
-def get_user(request:Request,db:DBSession=Depends(get_db)):
-    token=request.cookies.get(COOKIE,'')
-    sess=db.get(m.Session,digest(token)) if token else None
-    if not sess or sess.expires<=m.now(): raise HTTPException(401,'Войдите в аккаунт')
-    u=db.get(m.User,sess.user_id)
-    if not u: raise HTTPException(401,'Войдите в аккаунт')
-    return u
-def public_user(u): return {'id':u.id,'name':u.name,'email':u.email,'role':u.role,'profile':u.profile}
+def health(): return {'status':'ok','ai_configured':llm.configured(),'model':config.POLZA_MODEL,'stage':'starter','local_demo':config.BIZIT_LOCAL_DEMO}
+def public_user(u, db):
+    profile = {}
+    if u.role == 'provider':
+        profile = u.profile
+    elif u.role == 'customer':
+        business = db.get(m.BusinessProfile, u.id)
+        if business:
+            profile = {'company': business.company, 'industry': business.industry}
+    result = {'id':u.id,'name':u.name,'email':u.email,'role':u.role,'profile':profile}
+    if u.role == 'provider':
+        result['profile_completeness'] = assessment.provider_completeness(profile)
+    return result
 def login_session(u,request,response,db):
     old=request.cookies.get(COOKIE)
     if old:
@@ -70,18 +83,23 @@ def login_session(u,request,response,db):
     token=token_urlsafe(32)
     db.add(m.Session(token_hash=digest(token),user_id=u.id,expires=m.now()+timedelta(days=7)))
     db.commit(); response.set_cookie(COOKIE,token,httponly=True,secure=config.COOKIE_SECURE,samesite='lax',max_age=7*86400,path='/')
-    return public_user(u)
+    return public_user(u, db)
 @app.post('/api/auth/register',status_code=201)
 def register(body:s.Register,request:Request,response:Response,db:DBSession=Depends(get_db)):
+    auth.limit_attempts(request.client.host if request.client else '', 'register')
+    if not body.name.strip():
+        raise HTTPException(422, 'Введите имя')
     u=m.User(name=body.name.strip(),email=body.email.casefold().strip(),password_hash=ph.hash(body.password),profile={})
     db.add(u)
     try: db.flush(); return login_session(u,request,response,db)
     except IntegrityError: db.rollback(); raise HTTPException(409,'Аккаунт уже существует')
 @app.post('/api/auth/login')
 def login(body:s.Login,request:Request,response:Response,db:DBSession=Depends(get_db)):
+    auth.limit_attempts(request.client.host if request.client else '', 'login')
     u=db.scalar(select(m.User).where(m.User.email==body.email.casefold().strip()))
     try:
-        if not u or not ph.verify(u.password_hash,body.password): raise HTTPException(401,'Неверный логин или пароль')
+        if not ph.verify(u.password_hash if u else DUMMY_PASSWORD_HASH,body.password) or not u:
+            raise HTTPException(401,'Неверный логин или пароль')
     except (VerificationError,InvalidHashError): raise HTTPException(401,'Неверный логин или пароль')
     return login_session(u,request,response,db)
 @app.post('/api/auth/logout')
@@ -90,10 +108,18 @@ def logout(request:Request,response:Response,db:DBSession=Depends(get_db)):
     if sess: db.delete(sess); db.commit()
     response.delete_cookie(COOKIE,path='/'); return {'ok':True}
 @app.get('/api/me')
-def me(u:m.User=Depends(get_user)): return public_user(u)
+def me(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)): return public_user(u, db)
 @app.put('/api/me/role')
 def role(body:s.Role,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    u.role=body.role; db.commit(); return public_user(u)
+    u.role=body.role; db.commit(); return public_user(u, db)
+
+@app.put('/api/me/business-profile')
+def business_profile(body:s.BusinessProfile,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    if u.role != 'customer':
+        raise HTTPException(403, 'Выберите роль заказчика')
+    db.merge(m.BusinessProfile(user_id=u.id, **body.model_dump()))
+    db.commit()
+    return public_user(u, db)
 def visible_chat_kinds(role):
     private_kind = {'customer': 'diagnostic', 'provider': 'scoring'}.get(role)
     return ('project', private_kind) if private_kind else ('project',)
@@ -102,12 +128,47 @@ def member(db,u,cid):
     c=db.get(m.Chat,cid)
     if not c or c.kind not in visible_chat_kinds(u.role) or not db.get(m.ChatMember,(cid,u.id)): raise HTTPException(404,'Чат не найден')
     return c
-def chat_out(c): return {'id':c.id,'title':c.title,'kind':c.kind,'context':c.context}
+def chat_out(c):
+    data = {'id':c.id,'title':c.title,'kind':c.kind,'context':c.context}
+    if c.kind == 'scoring':
+        data['profile_completeness'] = assessment.provider_completeness(c.context.get('provider', {}))
+    return data
 def project_out(p): return {'id':p.id,'chat_id':p.chat_id,'passport':p.passport,'version':p.version,'status':p.status}
+
+def publication_out(publication, project):
+    preview = {key: project.passport.get(key) for key in ('industry','skills','budget_rub','deadline_days')}
+    publication_id = digest(json.dumps(
+        [project.id, publication.version, publication.created_at.isoformat(), publication.title, publication.summary],
+        ensure_ascii=False,
+    ))
+    return {
+        'project_id':project.id, 'version':publication.version, 'publication_id':publication_id, 'title':publication.title,
+        'summary':publication.summary, **preview,
+    }
+
+def withdraw_publication(db, project):
+    published = db.get(m.ProjectPublication, project.id)
+    if published:
+        db.delete(published)
+        db.execute(update(m.Deal).where(
+            m.Deal.project_id == project.id, m.Deal.status == 'applied'
+        ).values(status='cancelled'))
 def own_project(db,u,pid):
     p=db.get(m.Project,pid)
     if not p or p.owner_id!=u.id or u.role!='customer': raise HTTPException(404,'Задача не найдена')
     return p
+
+def lock_chat(db, cid):
+    db.execute(update(m.Chat).where(m.Chat.id == cid).values(title=m.Chat.title))
+
+def lock_project(db, project):
+    lock_chat(db, project.chat_id)
+    db.refresh(project)
+
+def snapshot_project(db, project):
+    key = (project.id, project.version)
+    if not db.get(m.ProjectVersion, key):
+        db.add(m.ProjectVersion(project_id=project.id, version=project.version, passport=project.passport))
 @app.get('/api/chats')
 def chats(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     query = select(m.Chat).join(m.ChatMember).where(
@@ -131,12 +192,23 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     if not body.text.strip(): raise HTTPException(422,'Пустое сообщение')
     if c.kind=='project':
         db.add(m.Message(chat_id=cid,author_id=u.id,role='user',text=body.text)); db.commit(); return {'ok':True}
-    # Do not silently overwrite an approved project; start a new chat for changes in starter.
-    project=db.scalar(select(m.Project).where(m.Project.chat_id==cid))
-    if project and project.status=='confirmed': raise HTTPException(409,'Задача подтверждена. Изменения — через новый чат в этой версии.')
     if c.owner_id!=u.id: raise HTTPException(403,'Недоступно')
-    count=db.scalar(select(func.count()).select_from(m.AIUsage).where(m.AIUsage.user_id==u.id,m.AIUsage.created_at>=m.now()-timedelta(days=1)))
-    if count>=config.AI_DAILY_CALL_LIMIT: raise HTTPException(429,'Лимит AI-запросов')
+    try:
+        llm.require_configuration()
+    except llm.LLMError as error:
+        raise HTTPException(503, str(error)) from error
+    # Serialize reservations for this account, then release the lock before calling Polza.
+    db.execute(update(m.User).where(m.User.id == u.id).values(name=m.User.name))
+    db.refresh(u)
+    db.refresh(c)
+    if c.kind not in visible_chat_kinds(u.role):
+        raise HTTPException(404, 'Чат не найден')
+    project = db.scalar(select(m.Project).where(m.Project.chat_id == cid))
+    count = db.scalar(select(func.count()).select_from(m.AIUsage).where(
+        m.AIUsage.user_id == u.id, m.AIUsage.created_at >= m.now() - timedelta(days=1)
+    ))
+    if count >= config.AI_DAILY_CALL_LIMIT:
+        raise HTTPException(429, 'Достигнут лимит AI-запросов за последние 24 часа')
     recent = select(m.Message).where(m.Message.chat_id == cid).order_by(
         m.Message.created_at.desc(), m.Message.id.desc()
     )
@@ -152,7 +224,7 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     for key in ('prompt_tokens','completion_tokens'):
         v=stats.get(key); setattr(usage,key,v if isinstance(v,int) and 0<=v<=2147483647 else None)
     # Serialize AI commits for this chat and re-read state after the external call.
-    db.execute(update(m.Chat).where(m.Chat.id == cid).values(title=m.Chat.title))
+    lock_chat(db, cid)
     db.refresh(c)
     db.refresh(u)
     project = db.scalar(
@@ -161,7 +233,6 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     latest = db.scalar(recent.limit(1))
     if (
         c.kind not in visible_chat_kinds(u.role)
-        or (project and project.status != 'draft')
         or context.build_context(c.kind, c.context, project) != prompt_context
         or (latest.id if latest else None) != last_message_id
     ):
@@ -173,72 +244,570 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         m.Message(chat_id=cid,author_id=u.id,role='user',text=body.text,created_at=received_at),
         m.Message(chat_id=cid,role='assistant',text=answer.reply,created_at=received_at+timedelta(microseconds=1)),
     ])
-    if answer.passport is not None:
-        passport=context.merge_draft(prompt_context['passport'], answer.passport)
-        c.context={'passport':passport,'source':'ai_draft'}
-        if project: project.passport=passport; project.version+=1
-        else: db.add(m.Project(owner_id=u.id,chat_id=cid,passport=passport))
+    if answer.passport is not None and prompt_context['status'] != 'confirmed':
+        c.context = context.merge_draft(prompt_context, 'passport', answer.passport)
+        passport = c.context['passport']
+        if not project:
+            db.add(m.Project(owner_id=u.id,chat_id=cid,passport=passport))
+        elif project.passport != passport:
+            project.passport = passport
+            project.version += 1
     if answer.provider is not None:
-        c.context={'provider':context.merge_draft(prompt_context['provider'], answer.provider),'source':'ai_draft'}
+        c.context = context.merge_draft(prompt_context, 'provider', answer.provider)
+    if answer.prototype_config is not None and prompt_context['status'] == 'confirmed':
+        c.context = {**c.context,'prototype_suggestion':{
+            'project_version':prompt_context['version'],'config':answer.prototype_config.model_dump(),
+        }}
     db.commit(); return {'ok':True,'context':c.context}
 @app.put('/api/me/provider-profile')
 def provider_profile(body:s.ProviderProfile,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     if u.role!='provider': raise HTTPException(403,'Выберите роль исполнителя')
-    u.profile=body.model_dump(); db.commit(); return public_user(u)
+    u.profile=body.model_dump(); db.commit(); return public_user(u, db)
 @app.put('/api/chats/{cid}/passport')
-def save_manual_passport(cid:str,body:s.Passport,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+def save_manual_passport(cid:str,body:s.Passport,version:int|None=None,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
     if u.role!='customer' or c.kind!='diagnostic' or c.owner_id!=u.id:
         raise HTTPException(403,'Недоступно')
+    lock_chat(db, cid)
     p=db.scalar(select(m.Project).where(m.Project.chat_id==cid))
-    if p and p.status!='draft': raise HTTPException(409,'Подтверждённая задача неизменяема в каркасе')
+    if version is not None and version != (p.version if p else 0):
+        raise HTTPException(409, 'Версия паспорта изменилась. Обновите чат.')
+    if p and p.status!='draft': raise HTTPException(409,'Откройте новую редакцию подтверждённой задачи')
     passport=body.model_dump()
     if p:
         p.passport=passport; p.version+=1
     else:
         p=m.Project(owner_id=u.id,chat_id=cid,passport=passport); db.add(p)
-    c.context={'passport':passport,'source':'manual'}
+    c.context=context.manual_passport(passport)
     db.commit(); return project_out(p)
 @app.get('/api/projects')
 def projects(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     if u.role != 'customer':
         return []
-    return [project_out(p) for p in db.scalars(select(m.Project).where(m.Project.owner_id==u.id))]
+    results = db.execute(select(m.Project,m.ProjectPublication).outerjoin(m.ProjectPublication).where(m.Project.owner_id==u.id))
+    return [{**project_out(p), 'publication':publication_out(publication,p) if publication else None}
+            for p, publication in results]
 @app.put('/api/projects/{pid}')
-def edit_project(pid:str,body:s.Passport,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+def edit_project(pid:str,body:s.Passport,version:int|None=None,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     p=own_project(db,u,pid)
-    if p.status!='draft': raise HTTPException(409,'Подтверждённая задача неизменяема в каркасе')
-    p.passport=body.model_dump(); p.version+=1; db.get(m.Chat,p.chat_id).context={'passport':p.passport}; db.commit(); return project_out(p)
+    lock_project(db, p)
+    if version is not None and version != p.version:
+        raise HTTPException(409, 'Версия паспорта изменилась. Обновите чат.')
+    if p.status!='draft': raise HTTPException(409,'Откройте новую редакцию подтверждённой задачи')
+    p.passport=body.model_dump(); p.version+=1
+    db.get(m.Chat,p.chat_id).context=context.manual_passport(p.passport)
+    db.commit(); return project_out(p)
 @app.post('/api/projects/{pid}/confirm')
-def confirm(pid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+def confirm(pid:str,version:int|None=None,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     p=own_project(db,u,pid)
-    missing=[k for k in ('industry','process','pain','goal','kpi','skills') if not p.passport.get(k)]
+    lock_project(db, p)
+    if version != p.version and (version is not None or (p.status == 'draft' and db.scalar(
+        select(m.ProjectVersion.project_id).where(m.ProjectVersion.project_id == p.id).limit(1)
+    ))):
+        raise HTTPException(409, 'Версия паспорта изменилась. Обновите чат.')
+    if db.get(m.Chat, p.chat_id).context.get('conflicts'):
+        raise HTTPException(409, 'Проверьте расхождения и сохраните паспорт вручную')
+    missing = assessment.passport_gaps(p.passport)
     if missing: raise HTTPException(422,'Не заполнены: '+', '.join(missing))
+    snapshot_project(db, p)
     p.status='confirmed'; db.commit(); return project_out(p)
+
+@app.post('/api/projects/{pid}/revise')
+def revise(pid:str,body:s.ProjectRevision,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    p = own_project(db,u,pid)
+    lock_project(db, p)
+    if p.status == 'draft' and p.version == body.version + 1 and db.get(m.ProjectVersion, (pid, body.version)):
+        return project_out(p)
+    if p.status != 'confirmed' or p.version != body.version:
+        raise HTTPException(409, 'Версия паспорта изменилась. Обновите чат.')
+    snapshot_project(db, p)
+    withdraw_publication(db, p)
+    p.version += 1
+    p.status = 'draft'
+    db.commit()
+    return project_out(p)
+
+@app.get('/api/projects/{pid}/versions')
+def project_versions(pid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    p = own_project(db,u,pid)
+    versions = db.scalars(select(m.ProjectVersion).where(
+        m.ProjectVersion.project_id == p.id
+    ).order_by(m.ProjectVersion.version.desc())).all()
+    return [{'version':v.version,'passport':v.passport} for v in versions]
+
+@app.post('/api/projects/{pid}/publish')
+def publish_project(pid:str,body:s.ProjectPublication,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    p = own_project(db,u,pid)
+    lock_project(db,p)
+    if p.status != 'confirmed' or p.version != body.version:
+        raise HTTPException(409,'Подтвердите текущую версию задачи')
+    publication = db.get(m.ProjectPublication,pid)
+    if publication:
+        if (publication.title,publication.summary) != (body.title,body.summary):
+            raise HTTPException(409,'Снимите задачу с публикации, чтобы изменить объявление')
+        return publication_out(publication,p)
+    publication = m.ProjectPublication(project_id=pid,**body.model_dump())
+    db.add(publication)
+    db.commit()
+    return publication_out(publication,p)
+
+@app.post('/api/projects/{pid}/unpublish')
+def unpublish_project(pid:str,body:s.PublicationConsent,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    p = own_project(db,u,pid)
+    lock_project(db,p)
+    if p.version != body.version:
+        raise HTTPException(409,'Версия задачи изменилась. Обновите чат.')
+    publication = db.get(m.ProjectPublication,pid)
+    if publication and publication_out(publication,p)['publication_id'] != body.publication_id:
+        raise HTTPException(409,'Публикация изменилась. Обновите чат.')
+    withdraw_publication(db,p)
+    db.commit()
+    return {'ok':True}
+
+@app.get('/api/opportunities')
+def opportunities(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    if u.role != 'provider':
+        raise HTTPException(403,'Выберите роль исполнителя')
+    profile = dict(u.profile,id=u.id,name=u.name)
+    active = {deal.project_id: deal.status for deal in db.scalars(
+        select(m.Deal).where(m.Deal.provider_id == u.id, m.Deal.status.not_in(('cancelled','declined')))
+    )}
+    results = db.execute(select(m.ProjectPublication,m.Project).join(m.Project).where(
+        m.Project.owner_id != u.id, m.Project.status == 'confirmed',
+        m.ProjectPublication.version == m.Project.version,
+    ).order_by(m.ProjectPublication.created_at.desc(),m.Project.id))
+    cards = []
+    for publication, project in results:
+        match = matching.assess(project.passport,profile,'balanced')
+        if not match['failed']:
+            cards.append({
+                **publication_out(publication,project), 'unknown':list(dict.fromkeys(
+                    'Условия выполнения' if label.startswith('Требование ') else label for label in match['unknown']
+                )),
+                'score':match['score'], 'score_max':match['score_max'],
+                'engagement':active.get(project.id),
+            })
+    return sorted(cards,key=lambda item:(bool(item['unknown']),-item['score'],-item['score_max']))
+
+def evaluate_matches(db, p, priority):
+    if p.status!='confirmed': raise HTTPException(409,'Подтвердите задачу')
+    profiles = [
+        dict(user.profile,id=user.id,name=user.name) for user in
+        db.scalars(select(m.User).where(m.User.role=='provider',m.User.id!=p.owner_id).order_by(m.User.id))
+        if user.profile
+    ]
+    return matching.evaluate(p.passport, profiles, priority), profiles
+
+def match_view(db, p, outcome):
+    return {
+        **outcome, 'project_version':p.version,
+        'excluded':len(outcome['excluded']),
+        'registry_candidates':registry.search(db, passport=p.passport)[:5],
+    }
+
 @app.get('/api/projects/{pid}/matches')
 def matches(pid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    p=own_project(db,u,pid)
-    if p.status!='confirmed': raise HTTPException(409,'Подтвердите задачу')
-    ps=[dict(x.profile,id=x.id,name=x.name) for x in db.scalars(select(m.User).where(m.User.role=='provider',m.User.id!=u.id)) if x.profile]
-    return matching.rank(p.passport,ps)
-def deal_out(d): return {k:getattr(d,k) for k in ('id','project_id','customer_id','provider_id','chat_id','status','terms')}
+    p = own_project(db,u,pid)
+    outcome, _ = evaluate_matches(db,p,'balanced')
+    return outcome['top']
+
+@app.post('/api/projects/{pid}/matches',status_code=201)
+def run_matching(pid:str,body:s.MatchRequest,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    p = own_project(db,u,pid)
+    lock_project(db,p)
+    if p.version != body.version:
+        raise HTTPException(409,'Версия паспорта изменилась. Обновите чат.')
+    outcome, profiles = evaluate_matches(db,p,body.priority)
+    view = match_view(db,p,outcome)
+    fingerprints = {p['id']: digest(json.dumps(p,ensure_ascii=False,sort_keys=True)) for p in profiles}
+    run = m.MatchRun(project_id=p.id,project_version=p.version,result={
+        **outcome,'profile_fingerprints':fingerprints,
+        'registry_ids':[card['id'] for card in view['registry_candidates']],
+    })
+    db.add(run)
+    db.commit()
+    return {**view,'id':run.id}
+
+@app.get('/api/registry')
+def regional_registry(q:str=Query(default='',max_length=120),offset:int=Query(default=0,ge=0),
+                      u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    cards = registry.search(db, q)
+    return {'total':len(cards), 'items':cards[offset:offset+20]}
+def deal_out(deal):
+    return {key:getattr(deal,key) for key in ('id','project_id','customer_id','provider_id','chat_id','status','terms')}
+
+
 @app.get('/api/deals')
 def deals(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    return [deal_out(d) for d in db.scalars(select(m.Deal).where(or_(m.Deal.customer_id==u.id,m.Deal.provider_id==u.id)))]
+    query = select(m.Deal).where(or_(m.Deal.customer_id==u.id,m.Deal.provider_id==u.id))
+    return [deal_out(deal) for deal in db.scalars(query)]
+
+
+def start_deal(db, project, provider, status, terms):
+    deal = db.scalar(select(m.Deal).where(m.Deal.project_id == project.id,m.Deal.provider_id == provider.id))
+    if deal and deal.status == status and deal.terms.get('version') == project.version:
+        return deal_out(deal)
+    if deal and deal.status not in ('declined','cancelled'):
+        raise HTTPException(409,'По этой задаче уже есть отклик, приглашение или общий чат. Откройте профиль.')
+    terms = {**terms, 'version':project.version, 'consent_id':uuid4().hex}
+    if deal:
+        deal.status = status
+        deal.terms = {**terms,'reopened':True}
+    else:
+        deal = m.Deal(project_id=project.id,customer_id=project.owner_id,provider_id=provider.id,
+                      status=status,terms=terms)
+        db.add(deal)
+    db.commit()
+    return deal_out(deal)
+
+
+def ensure_provider_fit(project, provider, priority='balanced'):
+    if not matching.rank(project.passport,[dict(provider.profile,id=provider.id,name=provider.name)],priority):
+        raise HTTPException(409,'Исполнитель не прошёл обязательные условия подбора')
+
+
 @app.post('/api/deals',status_code=201)
 def invite(body:s.Invite,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    p=own_project(db,u,body.project_id); target=db.get(m.User,body.provider_id)
-    if p.status!='confirmed' or not target or target.role!='provider' or target.id==u.id: raise HTTPException(409,'Приглашение недоступно')
-    if not matching.rank(p.passport,[dict(target.profile,id=target.id,name=target.name)]): raise HTTPException(409,'Исполнитель не соответствует базовым фильтрам')
-    d=m.Deal(project_id=p.id,customer_id=u.id,provider_id=target.id,terms={'passport':p.passport,'version':p.version}); db.add(d)
-    try: db.commit()
-    except IntegrityError: db.rollback(); raise HTTPException(409,'Приглашение уже существует')
-    return deal_out(d)
+    p = own_project(db,u,body.project_id)
+    lock_project(db,p)
+    if body.version is not None and body.version != p.version:
+        raise HTTPException(409,'Версия паспорта изменилась. Повторите подбор.')
+    target = db.get(m.User,body.provider_id)
+    if p.status != 'confirmed' or not target or target.role != 'provider' or target.id == u.id:
+        raise HTTPException(409,'Приглашение недоступно')
+    ensure_provider_fit(p,target,body.priority)
+    summary = {key:p.passport.get(key) for key in ('industry','goal','skills','budget_rub','deadline_days')}
+    return start_deal(db,p,target,'invited',{'passport':summary})
+
+
+@app.post('/api/opportunities/{pid}/apply',status_code=201)
+def apply_to_project(pid:str,body:s.PublicationConsent,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    if u.role != 'provider':
+        raise HTTPException(403,'Выберите роль исполнителя')
+    p = db.get(m.Project,pid)
+    if not p or p.owner_id == u.id:
+        raise HTTPException(404,'Задача не найдена')
+    lock_project(db,p)
+    publication = db.get(m.ProjectPublication,pid)
+    if not publication or p.status != 'confirmed' or publication.version != p.version:
+        raise HTTPException(404,'Задача не найдена')
+    published = publication_out(publication,p)
+    if body.version != publication.version or body.publication_id != published['publication_id']:
+        raise HTTPException(409,'Версия задачи изменилась. Обновите ленту.')
+    ensure_provider_fit(p,u)
+    return start_deal(db,p,u,'applied',{
+        'publication':published,'provider_name':u.profile.get('company') or u.name,
+    })
+
+
+def locked_deal(db, user, deal_id):
+    deal = db.get(m.Deal,deal_id)
+    if not deal or user.id not in (deal.customer_id,deal.provider_id):
+        raise HTTPException(404,'Приглашение или отклик не найден')
+    project = db.get(m.Project,deal.project_id)
+    lock_project(db,project)
+    db.refresh(deal)
+    return deal
+
+
+def check_consent(deal, body):
+    if (body or deal.terms.get('reopened')) and (
+        body is None or body.consent_id != deal.terms.get('consent_id')
+    ):
+        raise HTTPException(409,'Приглашение или отклик обновились. Обновите профиль.')
+
+
 @app.post('/api/deals/{did}/accept')
-def accept(did:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    d=db.scalar(select(m.Deal).where(m.Deal.id==did).with_for_update())
-    if not d or d.provider_id!=u.id: raise HTTPException(404,'Приглашение не найдено')
-    if d.status!='invited': raise HTTPException(409,'Приглашение уже обработано')
-    c=m.Chat(owner_id=d.customer_id,kind='project',title='Проектный чат',context={}); db.add(c); db.flush()
-    db.add_all([m.ChatMember(chat_id=c.id,user_id=x) for x in (d.customer_id,d.provider_id)])
-    d.chat_id=c.id; d.status='negotiation'; db.commit(); return deal_out(d)
+def accept(did:str,body:s.DealConsent|None=None,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = locked_deal(db,u,did)
+    if deal.status not in ('invited','applied'):
+        raise HTTPException(409,'Приглашение или отклик уже обработаны')
+    receiver = (deal.provider_id,'provider') if deal.status == 'invited' else (deal.customer_id,'customer')
+    if receiver != (u.id,u.role):
+        raise HTTPException(404,'Приглашение или отклик не найден')
+    check_consent(deal,body)
+    title = deal.terms.get('publication', {}).get('title') or 'Проектный чат'
+    chat = m.Chat(owner_id=deal.customer_id,kind='project',title=title,context={})
+    db.add(chat)
+    db.flush()
+    db.add_all([m.ChatMember(chat_id=chat.id,user_id=user_id) for user_id in (deal.customer_id,deal.provider_id)])
+    deal.chat_id = chat.id
+    deal.status = 'negotiation'
+    db.commit()
+    return deal_out(deal)
+
+
+@app.post('/api/deals/{did}/decline')
+@app.post('/api/deals/{did}/cancel')
+def close_pending_deal(did:str,request:Request,body:s.DealConsent|None=None,
+                       u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = locked_deal(db,u,did)
+    action = request.url.path.rsplit('/',1)[1]
+    result = 'declined' if action == 'decline' else 'cancelled'
+    if deal.status not in ('invited','applied') or not deal_policy.allowed(deal.status,result):
+        raise HTTPException(409,'Приглашение или отклик уже обработаны')
+    sender = deal.customer_id if deal.status == 'invited' else deal.provider_id
+    receiver = deal.provider_id if deal.status == 'invited' else deal.customer_id
+    if u.id != (receiver if action == 'decline' else sender):
+        raise HTTPException(404,'Приглашение или отклик не найден')
+    check_consent(deal,body)
+    deal.status = result
+    db.commit()
+    return deal_out(deal)
+
+def chat_deal(db, user, cid, *, write=False):
+    chat = member(db,user,cid)
+    if chat.kind != 'project':
+        raise HTTPException(404,'Условия сделки не найдены')
+    if write:
+        lock_chat(db,cid)
+    deal = db.scalar(select(m.Deal).where(m.Deal.chat_id == cid))
+    if not deal or user.id not in (deal.customer_id,deal.provider_id):
+        raise HTTPException(404,'Условия сделки не найдены')
+    return deal
+
+
+def deal_versions(db, deal):
+    return db.scalars(select(m.DealVersion).where(m.DealVersion.deal_id == deal.id)
+                      .order_by(m.DealVersion.version.desc())).all()
+
+
+def terms_view(db, deal, versions=None):
+    if versions is None:
+        versions = deal_versions(db,deal)
+    current = versions[0] if versions else None
+    approvals = db.scalars(select(m.DealApproval).where(m.DealApproval.deal_id == deal.id)).all() if current else []
+    by_version = {}
+    for approval in approvals:
+        by_version.setdefault(approval.version,set()).add(approval.user_id)
+    return {
+        'status':deal.status,
+        'current_version':current.version if current else 0,
+        'versions':[{
+            'version':version.version, 'terms':version.content,
+            'author':'customer' if version.author_id == deal.customer_id else 'provider',
+            'approvals':{
+                'customer':deal.customer_id in by_version.get(version.version, ()),
+                'provider':deal.provider_id in by_version.get(version.version, ()),
+            },
+        } for version in versions],
+    }
+
+
+@app.get('/api/chats/{cid}/terms')
+def read_terms(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid)
+    return {**terms_view(db,deal),'viewer':'customer' if u.id == deal.customer_id else 'provider'}
+
+
+@app.post('/api/chats/{cid}/terms',status_code=201)
+def propose_terms(cid:str,body:s.DealTermsUpdate,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    if deal.status != 'negotiation' and not deal_policy.allowed(deal.status,'negotiation'):
+        raise HTTPException(409,'На текущем этапе условия нельзя изменить')
+    versions = deal_versions(db,deal)
+    current = versions[0] if versions else None
+    version = current.version if current else 0
+    if version != body.base_version:
+        raise HTTPException(409,'Появилась новая версия условий. Обновите карточку.')
+    content = body.terms.model_dump()
+    if current and content == current.content:
+        return terms_view(db,deal,versions)
+    offered = m.DealVersion(deal_id=deal.id,version=version+1,author_id=u.id,content=content)
+    db.add(offered)
+    deal.status = 'negotiation'
+    db.commit()
+    return terms_view(db,deal,[offered,*versions])
+
+
+@app.post('/api/chats/{cid}/terms/{version}/approve')
+def approve_terms(cid:str,version:int,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    versions = deal_versions(db,deal)
+    if not versions or versions[0].version != version:
+        raise HTTPException(409,'Подтвердите текущую версию условий')
+    if deal.status not in ('negotiation','agreed'):
+        raise HTTPException(409,'На текущем этапе условия нельзя подтвердить')
+    key = (deal.id,version,u.id)
+    if not db.get(m.DealApproval,key):
+        db.add(m.DealApproval(deal_id=deal.id,version=version,user_id=u.id))
+        other = deal.provider_id if u.id == deal.customer_id else deal.customer_id
+        if db.get(m.DealApproval,(deal.id,version,other)):
+            deal.status = 'agreed'
+        db.commit()
+    return terms_view(db,deal,versions)
+
+
+def active_pilot(db,deal):
+    return db.scalar(select(m.Pilot).where(m.Pilot.deal_id == deal.id))
+
+
+def pilot_submissions(db,pilot):
+    return db.scalars(select(m.PilotSubmission).where(m.PilotSubmission.pilot_id == pilot.id)
+                      .order_by(m.PilotSubmission.revision.desc())).all()
+
+
+def pilot_out(db,deal,pilot,user):
+    viewer = 'customer' if deal.customer_id == user.id else 'provider'
+    state = {'viewer':viewer,'deal_status':deal.status,'pilot':None}
+    if not pilot:
+        if deal.status == 'agreed':
+            state['terms_version'] = db.scalar(select(func.max(m.DealVersion.version)).where(
+                m.DealVersion.deal_id == deal.id
+            ))
+        return state
+    version = db.get(m.DealVersion,(deal.id,pilot.terms_version))
+    state['pilot'] = {
+        'id':pilot.id,'status':pilot.status,'talent':pilot.talent,'terms_version':pilot.terms_version,
+        'terms':version.content,
+        'started_at':pilot.started_at.isoformat()+'Z','due_at':pilot.due_at.isoformat()+'Z',
+        'overdue':pilot.due_at < m.now(),
+        'submissions':[{
+            'id':submission.id,'revision':submission.revision,'summary':submission.summary,
+            'results':submission.results,'review':submission.review,
+            'eligible_for_acceptance':pilots.can_accept(submission.results),
+        } for submission in pilot_submissions(db,pilot)],
+    }
+    return state
+
+
+@app.get('/api/chats/{cid}/pilot')
+def read_pilot(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid)
+    return pilot_out(db,deal,active_pilot(db,deal),u)
+
+
+@app.post('/api/chats/{cid}/pilot/start')
+def start_pilot(cid:str,body:s.PilotStart,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    if deal.customer_id != u.id:
+        raise HTTPException(403,'Пилот запускает заказчик')
+    previous = active_pilot(db,deal)
+    if previous:
+        if previous.terms_version != body.terms_version:
+            raise HTTPException(409,'Пилот привязан к другой версии условий')
+        return pilot_out(db,deal,previous,u)
+    versions = deal_versions(db,deal)
+    if not deal_policy.allowed(deal.status,'in_progress') or not versions or versions[0].version != body.terms_version:
+        raise HTTPException(409,'Согласуйте текущую версию условий перед запуском')
+    approved = set(db.scalars(select(m.DealApproval.user_id).where(
+        m.DealApproval.deal_id == deal.id,m.DealApproval.version == body.terms_version,
+    )))
+    if approved != {deal.customer_id,deal.provider_id}:
+        raise HTTPException(409,'Нужны согласия двух участников')
+    terms = versions[0].content
+    talent = terms['price_rub'] == 0
+    if talent:
+        db.execute(update(m.User).where(m.User.id == deal.provider_id).values(name=m.User.name))
+        provider = db.get(m.User,deal.provider_id,populate_existing=True)
+        if provider.profile.get('kind') != 'talent' or not provider.profile.get('free_poc'):
+            raise HTTPException(409,'Бесплатный PoC доступен команде Talent с действующим согласием на бесплатный пилот')
+        if terms['duration_days'] > 14 or terms.get('data_mode') not in ('synthetic','deidentified'):
+            raise HTTPException(409,'Для Talent согласуйте срок до 14 дней и режим синтетических или обезличенных данных')
+        if db.get(m.ActiveTalentPilot,deal.provider_id):
+            raise HTTPException(409,'У команды уже есть активный бесплатный пилот')
+    started = m.now()
+    pilot = m.Pilot(deal_id=deal.id,terms_version=body.terms_version,talent=talent,
+                    started_at=started,due_at=started+timedelta(days=terms['duration_days']))
+    db.add(pilot)
+    db.flush()
+    if talent:
+        db.add(m.ActiveTalentPilot(provider_id=deal.provider_id,pilot_id=pilot.id))
+    deal.status = 'in_progress'
+    db.commit()
+    return pilot_out(db,deal,pilot,u)
+
+
+def require_pilot(db,deal):
+    pilot = active_pilot(db,deal)
+    if not pilot:
+        raise HTTPException(404,'Пилот не запущен')
+    return pilot
+
+
+@app.post('/api/chats/{cid}/pilot/submit')
+def submit_pilot(cid:str,body:s.PilotSubmission,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    if deal.provider_id != u.id:
+        raise HTTPException(403,'Результат сдаёт исполнитель')
+    pilot = require_pilot(db,deal)
+    terms = db.get(m.DealVersion,(deal.id,pilot.terms_version)).content
+    try:
+        results = pilots.evaluate_measurements(terms['metrics'],body.measurements)
+    except ValueError as error:
+        raise HTTPException(422,str(error)) from error
+    submissions = pilot_submissions(db,pilot)
+    current = submissions[0] if submissions else None
+    revision = current.revision if current else 0
+    if (pilot.status == 'review' and current and revision == body.base_revision+1
+            and current.summary == body.summary and current.results == results):
+        return pilot_out(db,deal,pilot,u)
+    if pilot.status != 'in_progress' or revision != body.base_revision:
+        raise HTTPException(409,'Результат уже обновился. Откройте актуальный пилот')
+    if m.now() > pilot.due_at:
+        raise HTTPException(409,'Срок сдачи пилота истёк')
+    db.add(m.PilotSubmission(pilot_id=pilot.id,revision=revision+1,summary=body.summary,results=results))
+    deal.status = pilot.status = 'review'
+    db.commit()
+    return pilot_out(db,deal,pilot,u)
+
+
+def release_talent_slot(db,deal,pilot):
+    if pilot.talent:
+        slot = db.get(m.ActiveTalentPilot,deal.provider_id)
+        if slot and slot.pilot_id == pilot.id:
+            db.delete(slot)
+
+
+@app.post('/api/chats/{cid}/pilot/review')
+def review_pilot(cid:str,body:s.PilotReview,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    if deal.customer_id != u.id:
+        raise HTTPException(403,'Результат проверяет заказчик')
+    pilot = require_pilot(db,deal)
+    submissions = pilot_submissions(db,pilot)
+    latest = submissions[0] if submissions else None
+    if not latest or latest.id != body.submission_id:
+        raise HTTPException(409,'Проверьте последнюю сдачу результата')
+    review = body.model_dump(exclude={'submission_id'})
+    if latest.review == review:
+        return pilot_out(db,deal,pilot,u)
+    if pilot.status != 'review' or latest.review:
+        raise HTTPException(409,'Результат уже обработан')
+    if body.decision == 'accept' and (not body.evidence_reviewed or not pilots.can_accept(latest.results)):
+        raise HTTPException(409,'Для приёмки нужны фактические измерения, выполнение всех KPI и проверка доказательств')
+    latest.review = review
+    next_status = {'changes':'in_progress','reject':'rejected','accept':'accepted'}[body.decision]
+    deal.status = pilot.status = next_status
+    if next_status in ('accepted','rejected'):
+        release_talent_slot(db,deal,pilot)
+    if next_status == 'accepted':
+        db.add_all(m.XPEvent(pilot_id=pilot.id,kind=kind,provider_id=deal.provider_id,points=points)
+                   for kind, points in pilots.XP_AWARDS.items())
+    db.commit()
+    return pilot_out(db,deal,pilot,u)
+
+
+@app.post('/api/chats/{cid}/pilot/cancel')
+def cancel_pilot(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    pilot = require_pilot(db,deal)
+    if pilot.status == 'cancelled':
+        return pilot_out(db,deal,pilot,u)
+    if not deal_policy.allowed(deal.status,'cancelled'):
+        raise HTTPException(409,'Завершённый пилот нельзя отменить')
+    deal.status = pilot.status = 'cancelled'
+    release_talent_slot(db,deal,pilot)
+    db.commit()
+    return pilot_out(db,deal,pilot,u)
+
+
+@app.get('/api/me/xp')
+def xp_history(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    if u.role != 'provider':
+        raise HTTPException(403,'Выберите роль исполнителя')
+    events = db.scalars(select(m.XPEvent).where(m.XPEvent.provider_id == u.id)
+                        .order_by(m.XPEvent.created_at.desc(),m.XPEvent.kind)).all()
+    return {'total':sum(event.points for event in events), 'events':[{
+        'pilot_id':event.pilot_id,'kind':event.kind,'points':event.points,'created_at':event.created_at.isoformat()+'Z',
+    } for event in events]}

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, JSON, UniqueConstraint
+from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, ForeignKeyConstraint, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
@@ -15,6 +15,13 @@ class User(Base):
     role: Mapped[str]=mapped_column(String(20),default='unselected')
     profile: Mapped[dict]=mapped_column(JSON,default=dict)
     created_at: Mapped[datetime]=mapped_column(DateTime,default=now)
+class BusinessProfile(Base):
+    __tablename__ = 'business_profiles'
+    user_id: Mapped[str] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    company: Mapped[str] = mapped_column(String(160), default='')
+    industry: Mapped[str] = mapped_column(String(120), default='')
+
+
 class Session(Base):
     __tablename__='sessions'
     token_hash: Mapped[str]=mapped_column(String(64),primary_key=True)
@@ -48,6 +55,37 @@ class Project(Base):
     passport: Mapped[dict]=mapped_column(JSON,default=dict)
     version: Mapped[int]=mapped_column(Integer,default=1)
     status: Mapped[str]=mapped_column(String(24),default='draft')
+class ProjectPublication(Base):
+    __tablename__ = 'project_publications'
+    project_id: Mapped[str] = mapped_column(ForeignKey('projects.id', ondelete='CASCADE'), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(120))
+    summary: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class MatchRun(Base):
+    __tablename__ = 'match_runs'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    project_id: Mapped[str] = mapped_column(ForeignKey('projects.id', ondelete='CASCADE'), index=True)
+    project_version: Mapped[int] = mapped_column(Integer)
+    result: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class RegistryCandidate(Base):
+    __tablename__ = 'registry_candidates'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    card: Mapped[dict] = mapped_column(JSON)
+
+
+class ProjectVersion(Base):
+    __tablename__ = 'project_versions'
+    project_id: Mapped[str] = mapped_column(ForeignKey('projects.id', ondelete='CASCADE'), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    passport: Mapped[dict] = mapped_column(JSON)
+
+
 class Deal(Base):
     __tablename__='deals'
     __table_args__=(UniqueConstraint('project_id','provider_id'),)
@@ -58,6 +96,116 @@ class Deal(Base):
     chat_id: Mapped[str|None]=mapped_column(ForeignKey('chats.id'),nullable=True)
     status: Mapped[str]=mapped_column(String(24),default='invited')
     terms: Mapped[dict]=mapped_column(JSON,default=dict)
+class DealVersion(Base):
+    __tablename__ = 'deal_versions'
+    deal_id: Mapped[str] = mapped_column(ForeignKey('deals.id', ondelete='CASCADE'), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    author_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    content: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class DealApproval(Base):
+    __tablename__ = 'deal_approvals'
+    __table_args__ = (
+        ForeignKeyConstraint(['deal_id','version'], ['deal_versions.deal_id','deal_versions.version'], ondelete='CASCADE'),
+    )
+    deal_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey('users.id'), primary_key=True)
+    approved_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class Pilot(Base):
+    __tablename__ = 'pilots'
+    __table_args__ = (
+        ForeignKeyConstraint(['deal_id','terms_version'], ['deal_versions.deal_id','deal_versions.version']),
+        UniqueConstraint('deal_id'),
+    )
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=uid)
+    deal_id: Mapped[str] = mapped_column(String(36))
+    terms_version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24),default='in_progress')
+    talent: Mapped[bool] = mapped_column(default=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+    due_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ActiveTalentPilot(Base):
+    __tablename__ = 'active_talent_pilots'
+    provider_id: Mapped[str] = mapped_column(ForeignKey('users.id',ondelete='CASCADE'),primary_key=True)
+    pilot_id: Mapped[str] = mapped_column(ForeignKey('pilots.id',ondelete='CASCADE'),unique=True)
+
+
+class PilotSubmission(Base):
+    __tablename__ = 'pilot_submissions'
+    __table_args__ = (UniqueConstraint('pilot_id','revision'),)
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=uid)
+    pilot_id: Mapped[str] = mapped_column(ForeignKey('pilots.id',ondelete='CASCADE'))
+    revision: Mapped[int] = mapped_column(Integer)
+    summary: Mapped[str] = mapped_column(Text)
+    results: Mapped[list] = mapped_column(JSON)
+    review: Mapped[dict|None] = mapped_column(JSON,nullable=True)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+
+
+class XPEvent(Base):
+    __tablename__ = 'xp_events'
+    pilot_id: Mapped[str] = mapped_column(ForeignKey('pilots.id',ondelete='CASCADE'),primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30),primary_key=True)
+    provider_id: Mapped[str] = mapped_column(ForeignKey('users.id'),index=True)
+    points: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+
+
+class Sandbox(Base):
+    __tablename__ = 'sandboxes'
+    __table_args__ = (
+        ForeignKeyConstraint(['project_id','project_version'], ['project_versions.project_id','project_versions.version']),
+        UniqueConstraint('project_id','project_version'),
+    )
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=uid)
+    project_id: Mapped[str] = mapped_column(String(36))
+    project_version: Mapped[int] = mapped_column(Integer)
+
+
+class SandboxVersion(Base):
+    __tablename__ = 'sandbox_versions'
+    sandbox_id: Mapped[str] = mapped_column(ForeignKey('sandboxes.id',ondelete='CASCADE'),primary_key=True)
+    version: Mapped[int] = mapped_column(Integer,primary_key=True)
+    config: Mapped[dict] = mapped_column(JSON)
+
+
+class SandboxDocument(Base):
+    __tablename__ = 'sandbox_documents'
+    __table_args__ = (
+        ForeignKeyConstraint(['sandbox_id','version'], ['sandbox_versions.sandbox_id','sandbox_versions.version']),
+    )
+    id: Mapped[str] = mapped_column(String(36),primary_key=True)
+    sandbox_id: Mapped[str] = mapped_column(String(36),index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    input_hash: Mapped[str] = mapped_column(String(64))
+    extraction: Mapped[dict] = mapped_column(JSON)
+    reviewed: Mapped[dict|None] = mapped_column(JSON(none_as_null=True),nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+
+
+class SandboxGrant(Base):
+    __tablename__ = 'sandbox_grants'
+    sandbox_id: Mapped[str] = mapped_column(ForeignKey('sandboxes.id',ondelete='CASCADE'),primary_key=True)
+    provider_id: Mapped[str] = mapped_column(ForeignKey('users.id',ondelete='CASCADE'),primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class SandboxFeedback(Base):
+    __tablename__ = 'sandbox_feedback'
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=uid)
+    sandbox_id: Mapped[str] = mapped_column(ForeignKey('sandboxes.id',ondelete='CASCADE'),index=True)
+    author_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime,default=now)
+
+
 class AIUsage(Base):
     __tablename__='llm_usage'
     id: Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
