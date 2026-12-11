@@ -1,0 +1,17 @@
+# Example only: do not activate until the VPS release gate is satisfied.
+[Unit]
+Description=BizIT
+After=network.target postgresql.service
+[Service]
+User=bizit
+Group=bizit
+WorkingDirectory=/opt/bizit
+EnvironmentFile=/opt/bizit/.env
+ExecStart=/opt/bizit/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+[Install]
+WantedBy=multi-user.target

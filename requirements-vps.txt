@@ -1,0 +1,4 @@
+-r requirements.txt
+psycopg[binary]>=3.2,<4
+# Alembic is required when the migration task is implemented.
+alembic>=1.13,<2

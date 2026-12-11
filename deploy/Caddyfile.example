@@ -1,0 +1,4 @@
+# Replace with the real hostname; activate after DNS and HTTPS checks.
+bizit.example.com {
+    reverse_proxy 127.0.0.1:8000
+}

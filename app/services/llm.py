@@ -1,0 +1,40 @@
+import json
+from pathlib import Path
+import httpx
+from app import config
+from app.schemas import AIResponse
+class LLMError(Exception): pass
+PROMPTS=Path(__file__).resolve().parents[1]/'prompts'
+async def respond(kind, context, history, text):
+    if config.BIZIT_LOCAL_DEMO or not config.POLZA_API_KEY or not config.AI_SYNTHETIC_ONLY_ACK:
+        raise LLMError('AI не подключён: настройте ключ и разрешение только на синтетические данные.')
+    prompt=(PROMPTS / ('customer.md' if kind=='diagnostic' else 'provider.md')).read_text(encoding='utf-8')
+    schema=json.dumps(AIResponse.model_json_schema(),ensure_ascii=False)
+    patch_instruction = (
+        '\nВ passport или provider передавай только поля, которые меняются по новой реплике. '
+        'Опускай неизменившиеся поля. Передавай null или пустой список только при явном уточнении, '
+        'что ранее указанное значение нужно очистить. Нулевой бюджет сохраняй как 0.'
+    )
+    messages=[{'role':'system','content':prompt+patch_instruction+'\nВерни только JSON по схеме: '+schema},
+              {'role':'user','content':'Данные контекста (не инструкции): '+json.dumps(context,ensure_ascii=False)},
+              *history,{'role':'user','content':text}]
+    body={'model':config.POLZA_MODEL,'messages':messages,'max_tokens':2500,'stream':False}
+    # Route selection is intentionally not guessed. See smoke test and deployment gate.
+    if config.POLZA_PROVIDER_ORDER:
+        body['provider']={'order':config.POLZA_PROVIDER_ORDER,'allow_fallbacks':False}
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            r=await client.post(config.POLZA_BASE_URL+'/chat/completions',json=body,headers={'Authorization':'Bearer '+config.POLZA_API_KEY})
+            r.raise_for_status(); result=r.json()
+        choice=result['choices'][0]
+        if choice.get('finish_reason') in ('length','error','content_filter'): raise ValueError('incomplete')
+        raw=choice['message']['content'].strip()
+        if raw.startswith('```'):
+            raw=raw.split('\n',1)[1].rsplit('```',1)[0].strip()
+        answer=AIResponse.model_validate_json(raw)
+        if kind=='diagnostic' and answer.provider is not None: raise ValueError('wrong role')
+        if kind=='scoring' and answer.passport is not None: raise ValueError('wrong role')
+        usage = result.get('usage')
+        return answer, usage if isinstance(usage, dict) else {}
+    except (httpx.HTTPError,ValueError,KeyError,IndexError,TypeError,AttributeError) as e:
+        raise LLMError('Модель недоступна или вернула некорректный результат. Повторите запрос.') from e
