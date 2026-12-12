@@ -266,6 +266,10 @@ async function render({showProjectNext = false} = {}) {
     clearInterval(poll);
     const current = () => renderVersion === version;
     const chatId = active;
+    if (view === 'profile') {
+        await refresh();
+        if (!current()) return;
+    }
     const history = el('nav', {class:'history', 'aria-label':'История чатов'});
     const threadTitle = el('b', {class:'thread-title'});
 
@@ -309,7 +313,11 @@ async function render({showProjectNext = false} = {}) {
     const backdrop = btn('Закрыть список чатов', () => toggleDrawer(false), 'drawer-backdrop');
     backdrop.tabIndex = -1;
     backdrop.setAttribute('aria-hidden', 'true');
-    const drawer = iconButton('menu', 'Список чатов', () => toggleDrawer(true), 'mobile menu-toggle');
+    const drawer = iconButton('menu', 'Список чатов', wrap(async () => {
+        toggleDrawer(true);
+        await refresh();
+        if (current()) drawHistory();
+    }), 'mobile menu-toggle');
     drawer.setAttribute('aria-controls', side.id);
     drawer.setAttribute('aria-expanded', 'false');
     function toggleDrawer(open) {
@@ -1534,7 +1542,6 @@ function expertReviewPanel() {
 
 const BUSINESS_FIELDS = [['company','Организация',160], ['industry','Отрасль',120]];
 async function profile(inner) {
-    await refresh();
     const customer = me.role === 'customer';
     const fields = customer ? BUSINESS_FIELDS : PROVIDER_FIELDS;
     const xp = customer ? null : await api('/me/xp');
@@ -1560,14 +1567,14 @@ async function profile(inner) {
             switchRole.disabled = false;
         }
     });
-    inner.append(el('h1', {}, me.name), txt(me.email+' · '+(customer ? 'Заказчик' : 'Исполнитель')), switchRole,
+    inner.append(...[el('h1', {}, me.name), txt(me.email+' · '+(customer ? 'Заказчик' : 'Исполнитель')), switchRole,
         panel(customer ? 'Профиль заказчика' : 'Компетенции и портфолио',
             readable(me.profile, fields), customer ? null : completenessCard(me.profile_completeness), editDetails('Редактировать профиль', me.profile, fields, updateProfile),
             el('div', {id:'profile-status', role:'status'})),
         panel(invitationTitle, ...(projects.length ? projects : [txt('Откликов и приглашений пока нет.')])),
         customer ? null : opportunitiesPanel(), proof, me.can_review_evidence ? expertReviewPanel() : null,
         xp ? xpPanel(xp) : null, registrySearch(),
-        telegramSection, btn('Выйти', wrap(logout)));
+        telegramSection, btn('Выйти', wrap(logout))].filter(Boolean));
 }
 
 (async()=>{try{health=await api('/health')}catch{}try{me=await api('/me')}catch{}try{await start()}catch(e){showError(e)}})();
