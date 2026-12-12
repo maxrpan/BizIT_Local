@@ -11,3 +11,14 @@ POLZA_PROVIDER_ORDER = [x.strip() for x in os.getenv('POLZA_PROVIDER_ORDER', '')
 AI_DAILY_CALL_LIMIT = int(os.getenv('AI_DAILY_CALL_LIMIT', '30'))
 BIZIT_LOCAL_DEMO = os.getenv('BIZIT_LOCAL_DEMO', 'false').lower() == 'true'
 APP_ENV = os.getenv('APP_ENV','development').lower()
+
+POLZA_TTS_MODEL = os.getenv('POLZA_TTS_MODEL', 'elevenlabs/eleven-v4').strip()
+POLZA_TTS_VOICE = os.getenv('POLZA_TTS_VOICE', 's3TPKV1kjDlVtZbl4Ksh').strip()
+
+POLZA_STT_MODEL = os.getenv('POLZA_STT_MODEL', 'openai/whisper-1').strip()
+POLZA_STT_FALLBACK_MODEL = os.getenv('POLZA_STT_FALLBACK_MODEL', 'openai/whisper-large-v3-turbo').strip()
+
+TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
+TELEGRAM_RUN_LOCAL = os.getenv('BIZIT_TELEGRAM_RUN_LOCAL', '').lower() == 'true'
+TELEGRAM_WEB_URL = os.getenv('TELEGRAM_WEB_URL', '').rstrip('/')
+TELEGRAM_LOOPBACK_URL = os.getenv('BIZIT_TELEGRAM_LOOPBACK_URL', '')

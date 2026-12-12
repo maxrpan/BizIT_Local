@@ -22,3 +22,5 @@ def pytest_sessionfinish():
 
     engine.dispose()
     folder.cleanup()
+
+os.environ['BIZIT_TELEGRAM_RUN_LOCAL'] = 'false'

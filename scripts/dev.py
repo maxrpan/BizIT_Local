@@ -17,8 +17,8 @@ def main():
     parser.add_argument('--setup', action='store_true', help='Install dependencies only')
     parser.add_argument('--port', type=int, default=8000)
     args = parser.parse_args()
-    if sys.version_info[:2] not in {(3, 12), (3, 13)}:
-        parser.error('Use Python 3.12 or 3.13')
+    if sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}:
+        parser.error('Use Python 3.12, 3.13 or 3.14')
     if not 1024 <= args.port <= 65535:
         parser.error('Port must be 1024–65535')
     if sum((args.demo, args.test, args.setup)) > 1:
@@ -51,6 +51,8 @@ def main():
         env['BIZIT_LOCAL_DEMO'] = 'false'
     if args.test:
         return subprocess.call([str(py), '-m', 'pytest', '-q'], env=env)
+    env['BIZIT_TELEGRAM_RUN_LOCAL'] = 'false' if args.demo else 'true'
+    env['BIZIT_TELEGRAM_LOOPBACK_URL'] = f'http://127.0.0.1:{args.port}'
     print(f'BizIT: http://127.0.0.1:{args.port} | API: http://127.0.0.1:{args.port}/docs', flush=True)
     print('Ctrl+C to stop; Python auto-reloads, refresh browser for UI changes.', flush=True)
     try:

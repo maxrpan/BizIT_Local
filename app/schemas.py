@@ -15,6 +15,7 @@ class BusinessProfile(BaseModel):
     industry: str=Field(default='',max_length=120)
 class TextIn(BaseModel):
     text: str=Field(min_length=1,max_length=12000)
+    request_id: UUID4 | None = None
 
 Label = Annotated[str, Field(min_length=1, max_length=160)]
 Description = Annotated[str, Field(min_length=1, max_length=1000)]
@@ -156,6 +157,7 @@ class SandboxFeedback(StructuredEntry):
 class AIResponse(BaseModel):
     model_config=ConfigDict(extra='forbid')
     reply: str=Field(min_length=1,max_length=12000)
+    conversation_summary: str | None = Field(default=None, min_length=1, max_length=4000)
     passport: Passport|None=None
     provider: ProviderProfile|None=None
     prototype_config: InvoiceConfig|None=None

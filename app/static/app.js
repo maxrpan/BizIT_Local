@@ -1,15 +1,141 @@
 'use strict';
-const root=document.querySelector('#root');let me=null,chats=[],deals=[],active=null,view='chat',authMode='login',busy=false,poll=null,health=null;
+const root=document.querySelector('#root');let me=null,chats=[],deals=[],active=null,view='chat',authMode='login',poll=null,health=null;
 const el=(tag,attrs={},...children)=>{const n=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')n.className=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else n.setAttribute(k,v)}for(const c of children.flat())if(c!=null)n.append(c instanceof Node?c:document.createTextNode(String(c)));return n};
 const btn=(label,fn,cls='')=>el('button',{class:cls,type:'button',onclick:fn},label);const txt=(t)=>el('p',{},t);const brand=()=>el('div',{class:'brand'},'BizIT');
-async function api(path,method='GET',data){let r=await fetch('/api'+path,{method,headers:{'Content-Type':'application/json','X-BizIT-Request':'1'},body:data===undefined?undefined:JSON.stringify(data)});let j=await r.json();if(!r.ok)throw Error((typeof j.detail==='string'?j.detail:JSON.stringify(j.detail))+(r.headers.get('X-Request-ID')?' · ID: '+r.headers.get('X-Request-ID'):''));return j}
+async function api(path,method='GET',data){let r=await fetch('/api'+path,{method,headers:{'Content-Type':'application/json','X-BizIT-Request':'1'},body:data===undefined?undefined:JSON.stringify(data)});if(r.status===204)return;let j=await r.json();if(!r.ok)throw Error((typeof j.detail==='string'?j.detail:JSON.stringify(j.detail))+(r.headers.get('X-Request-ID')?' · ID: '+r.headers.get('X-Request-ID'):''));return j}
 function showError(e){const n=document.querySelector('#error');if(n)n.textContent=e.message;else alert(e.message)}
 function wrap(fn){return async()=>{try{await fn()}catch(e){showError(e)}}}
+const themeKey = 'bizit-theme';
+const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+    document.documentElement.dataset.theme = preference(themeKey) || (systemTheme.matches ? 'dark' : 'light');
+}
+applyTheme();
+systemTheme.addEventListener('change', applyTheme);
+
+const iconPaths = {
+    file:'M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z M13 3v7h7 M8 14h8 M8 17h5',
+    mic:'M9 10V6a3 3 0 1 1 6 0v4a3 3 0 1 1-6 0z M5 10v1a7 7 0 0 0 14 0v-1 M12 18v4 M9 22h6',
+    photo:'M3 7h4l2-3h6l2 3h4v13H3z M16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
+    profile:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0z M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2',
+    send:'M12 19V5 M5 12l7-7 7 7',
+    plus:'M12 5v14 M5 12h14',
+    menu:'M4 6h16 M4 12h16 M4 18h16',
+    close:'M6 6l12 12 M18 6 6 18',
+    arrow:'M4 12h15 M13 6l6 6-6 6',
+    play:'M8 5l12 7-12 7z',
+    stop:'M6 6h12v12H6z',
+};
+const svgNS = 'http://www.w3.org/2000/svg';
+function icon(name) {
+    const svg = document.createElementNS(svgNS, 'svg');
+    for (const [key, value] of Object.entries({
+        viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':'1.7',
+        'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':'true', focusable:'false',
+    })) svg.setAttribute(key, value);
+    function path(d, cls) {
+        const node = document.createElementNS(svgNS, 'path');
+        node.setAttribute('d', d);
+        if (cls) node.setAttribute('class', cls);
+        svg.append(node);
+    }
+    if (name === 'trash') {
+        path('M7 9l1 11h8l1-11 M10 11v6 M14 11v6', 'trash-bin');
+        path('M4 7h16 M9 7V4h6v3', 'trash-lid');
+    } else if (name === 'sound') {
+        path('M3.5 9.25h3.8l4.8-4.1a.65.65 0 0 1 1.08.5v12.7a.65.65 0 0 1-1.08.5l-4.8-4.1H3.5a1 1 0 0 1-1-1v-3.5a1 1 0 0 1 1-1Z');
+        path('M16.15 9.45a3.7 3.7 0 0 1 0 5.1M19 6.7a7.55 7.55 0 0 1 0 10.6', 'sound-wave');
+        path('M4 20 20 4', 'sound-slash-cut');
+        path('M4 20 20 4', 'sound-slash');
+    } else if (name === 'theme') {
+        path('M12 2.7v2.05m0 14.5v2.05M2.7 12h2.05m14.5 0h2.05M6.15 6.15l1.5 1.5m8.7 8.7 1.5 1.5m0-11.7-1.5 1.5m-8.7 8.7-1.5 1.5', 'day-rays');
+        path('M17.15 12a5.15 5.15 0 1 1-10.3 0 5.15 5.15 0 0 1 10.3 0Z');
+        path('M12 6.85a5.15 5.15 0 0 1 0 10.3Z', 'theme-dial');
+        path('M19.2 3.9v3.2m-1.6-1.6h3.2', 'night-star');
+    } else path(iconPaths[name]);
+    return svg;
+}
+
+function iconButton(name, label, action, cls, withText = false) {
+    const button = btn('', action, 'icon-button '+cls);
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.replaceChildren(icon(name), ...(withText ? [el('span', {}, label)] : []));
+    return button;
+}
+
+function themeButton() {
+    const control = iconButton('theme', 'Сменить тему', () => {
+        const documentRoot = document.documentElement;
+        const theme = documentRoot.dataset.theme === 'dark' ? 'light' : 'dark';
+        preference(themeKey, theme);
+        documentRoot.classList.add('theme-switching');
+        documentRoot.dataset.theme = theme;
+        sync();
+        requestAnimationFrame(() => requestAnimationFrame(() => documentRoot.classList.remove('theme-switching')));
+    }, 'theme-button');
+    function sync() {
+        const dark = document.documentElement.dataset.theme === 'dark';
+        control.dataset.appearance = dark ? 'dark' : 'light';
+        const label = dark ? 'Включить светлую тему' : 'Включить тёмную тему';
+        control.setAttribute('aria-label', label);
+        control.title = label;
+    }
+    sync();
+    return control;
+}
+
+let disposeComposer = () => {};
+let renderVersion = 0;
+let creatingChat = false;
+let refreshVersion = 0;
+const chatDrafts = new Map();
+
+function showTelegramPairing() {
+    const ticket = new URLSearchParams(location.hash.slice(1)).get('telegram');
+    if (!ticket || !health?.telegram_enabled || !me || me.role === 'unselected') return;
+    history.replaceState(null, '', location.pathname + location.search);
+    const dialog = el('dialog', {class:'delete-dialog', 'aria-labelledby':'telegram-pair-title'});
+    const content = el('div', {});
+    const error = el('p', {class:'error', role:'alert'});
+    const close = btn('Закрыть', () => dialog.close());
+    const confirmButton = btn('Получить код', async () => {
+        confirmButton.disabled = true;
+        try {
+            const result = await api('/telegram/pair', 'POST', {ticket});
+            content.replaceChildren(txt('Отправьте эту команду в личном чате с ботом. Она подтверждает, что Telegram-аккаунт принадлежит вам.'),
+                el('pre', {class:'pair-code'}, '/link '+result.code));
+            confirmButton.hidden = true;
+        } catch (failure) {
+            error.textContent = failure.message;
+            confirmButton.disabled = false;
+        }
+    }, 'primary');
+    content.append(txt('Вы вошли как '+me.email+'. После подтверждения вы сможете открывать свои AI-диалоги из Telegram.'));
+    dialog.append(el('h2', {id:'telegram-pair-title'}, 'Подключить Telegram'), content, error,
+        el('div', {class:'row dialog-actions'}, close, confirmButton));
+    dialog.addEventListener('close', () => dialog.remove(), {once:true});
+    root.append(dialog);
+    dialog.showModal();
+}
+
+async function telegramProfile() {
+    if (!health?.telegram_enabled) return null;
+    const binding = await api('/telegram/status');
+    return panel('Telegram', txt(binding.linked ? 'Аккаунт Telegram подключён.' : 'Чтобы подключиться, напишите боту /start.'),
+        binding.linked ? btn('Отключить Telegram', wrap(async () => {
+            await api('/telegram/link', 'DELETE');
+            await render();
+        })) : null);
+}
+
 function gate() {
+    renderVersion++;
+    disposeComposer();
     clearInterval(poll);
     const error = el('div', {id:'error', class:'error', role:'alert'});
     const card = el('div', {class:'auth'}, brand());
-    root.replaceChildren(el('div', {class:'gate'}, card));
+    root.replaceChildren(el('div', {class:'gate'}, el('div', {class:'gate-theme'}, themeButton()), card));
     if (me?.role === 'unselected') {
         const choices = el('div', {class:'auth'});
         for (const [role, label] of [['customer','Я заказчик'],['provider','Я исполнитель']]) {
@@ -66,28 +192,325 @@ function gate() {
     card.append(el('h1', {}, registering ? 'Создайте аккаунт' : 'Войдите в BizIT'), form, toggle);
     if (health?.local_demo) card.append(txt('Демо-база: синтетические аккаунты, AI отключён.'));
 }
-async function refresh(){[chats,deals]=await Promise.all([api('/chats'),api('/deals')]);}
+async function refresh() {
+    const version = ++refreshVersion;
+    const result = await Promise.all([api('/chats'), api('/deals')]);
+    if (version === refreshVersion) [chats, deals] = result;
+}
 async function start(){if(!me||me.role==='unselected'){gate();return}await refresh();active=chats[0]?.id||null;view='chat';await render()}
-async function logout(){await api('/auth/logout','POST');me=null;active=null;gate()}
-async function newChat(){let c=await api('/chats','POST');active=c.id;view='chat';await refresh();await render()}
-async function openChat(id){active=id;view='chat';await render()}
-function panel(title,...content){return el('section',{class:'panel'},el('b',{},title),...content)}
-async function render(){clearInterval(poll);root.replaceChildren();let hist=el('div',{class:'history'});for(let kind of ['ai','project']){hist.append(el('small',{},kind==='ai'?'Диалоги с ИИ':'Проектные чаты'));for(let c of chats.filter(c=>kind==='project'?c.kind==='project':c.kind!=='project'))hist.append(btn(c.title,wrap(()=>openChat(c.id)),c.id===active&&view==='chat'?'active':''))}let side=el('aside',{class:'side'},brand(),btn('+ Новый чат',wrap(newChat)),hist,btn(me.name+' · Мой профиль'+(deals.some(isIncomingDeal)?' • новое согласование':''),wrap(async()=>{view='profile';await render()})));let main=el('div',{class:'main'}),inner=el('div',{class:'inner'});main.append(inner);let top=el('header',{class:'top'},el('div',{class:'row'},btn('☰',()=>side.classList.toggle('open'),'mobile'),el('b',{},view==='profile'?'Мой профиль':'BizIT AI'),el('small',{class:'statuspill'},health?.local_demo?'Демо · AI выключен':health?.ai_configured?'API настроен':'AI не подключён')),btn('Профиль',wrap(async()=>{view='profile';await render()})));root.append(el('div',{class:'shell'},side,el('section',{class:'work'},top,main)));inner.append(el('div',{id:'error',class:'error',role:'alert'}));if(view==='profile'){await profile(inner);return}if(!active){inner.append(el('div',{class:'welcome'},el('h1',{},'Начнём?'),btn('Новый чат',wrap(newChat),'primary')));return}let d=await api('/chats/'+active+'/messages');if(!d.messages.length)inner.append(el('div',{class:'welcome'},el('h1',{},d.chat.kind==='scoring'?'Что умеет ваша команда?':d.chat.kind==='project'?'Обсудите проект':'Что хотите улучшить в бизнесе?'),txt('Расскажите обычными словами.')));let msglist=el('div',{class:'inner'});const draw=ms=>{msglist.replaceChildren(...ms.map(m=>el('div',{class:'bubble '+(m.mine?'mine':'other')},el('small',{},m.mine?'Вы':m.role==='assistant'?'BizIT AI':'Собеседник'),el('div',{},m.text))))};draw(d.messages);inner.append(msglist);
-if(d.chat.kind==='diagnostic'&&d.chat.context.passport){
-    const project = (await api('/projects')).find(p => p.chat_id === d.chat.id);
-    if(project) inner.append(projectCard(project, d.chat.context, inner));
+async function logout(){await api('/auth/logout','POST');me=null;active=null;chatDrafts.clear();gate()}
+async function newChat() {
+    if (creatingChat) return;
+    creatingChat = true;
+    const previous = root.querySelector('.composer-dock');
+    if (previous) previous.inert = true;
+    try {
+        const chat = await api('/chats', 'POST');
+        active = chat.id;
+        view = 'chat';
+        await refresh();
+        await render();
+    } finally {
+        if (previous) previous.inert = false;
+        creatingChat = false;
+    }
 }
-if(d.chat.kind==='scoring'&&d.chat.context.provider)inner.append(panel('Черновик профиля',readable(d.chat.context.provider,PROVIDER_FIELDS),draftSources(d.chat.context,PROVIDER_FIELDS),completenessCard(d.chat.profile_completeness),btn('Сохранить профиль',wrap(async()=>{me=await api('/me/provider-profile','PUT',d.chat.context.provider);alert('Профиль сохранён как заявленный')}),'primary')));
-if(d.chat.kind==='diagnostic'&&me.role==='customer'){let existing=(await api('/projects')).find(p=>p.chat_id===active);if(!existing||existing.status==='draft')inner.append(editDetails('Заполнить / уточнить задачу вручную',existing?.passport||{},PASSPORT_FIELDS,async value=>{await api('/chats/'+d.chat.id+'/passport?version='+(existing?.version ?? 0),'PUT',value);await render()}));}
-if(d.chat.kind==='scoring'&&me.role==='provider')inner.append(editDetails('Заполнить профиль вручную',d.chat.context.provider||me.profile||{},PROVIDER_FIELDS,async value=>{me=await api('/me/provider-profile','PUT',value);await render()}));
-const terms = d.chat.kind === 'project' ? termsPanel(d.chat.id) : null;
-const pilot = terms ? pilotPanel(d.chat.id) : null;
-if (terms) {
-    inner.append(terms.node,pilot.node);
-    Promise.all([terms.refresh(),pilot.refresh()]).catch(showError);
+
+async function openChat(id) {
+    if (active === id && view === 'chat') {
+        root.querySelector('.drawer-close')?.click();
+        return;
+    }
+    active = id;
+    view = 'chat';
+    await render();
 }
-let ta=el('textarea',{placeholder:'Сообщение…','aria-label':'Сообщение'}),send=btn('↑',async()=>{if(busy||!ta.value.trim())return;busy=true;send.disabled=true;let text=ta.value;try{await api('/chats/'+active+'/messages','POST',{text});await render()}catch(e){showError(e)}finally{busy=false;send.disabled=false}},'primary');ta.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send.click()}});inner.append(el('div',{class:'composer'},ta,send),el('div',{class:'foot'},d.chat.kind==='project'?'Реальный чат двух аккаунтов':health?.ai_configured?'AI API настроен · только тестовые данные':'AI отключён · доступно ручное заполнение'));main.scrollTop=main.scrollHeight;
-if(d.chat.kind==='project'){let id=active;poll=setInterval(async()=>{if(active!==id||view!=='chat')return;try{let fresh=await api('/chats/'+id+'/messages');if(active===id&&view==='chat'){draw(fresh.messages);await Promise.all([terms.refresh(),pilot.refresh()])}}catch{}},3000)}}
+
+function panel(title, ...content) {
+    return el('section', {class:'panel'}, el('b', {}, title), ...content);
+}
+
+function showDeleteChat(chat, onRemoved) {
+    const message = 'Переписка и сохранённая озвучка будут удалены без возможности восстановления. Связанные задачи и сделки сохранятся.';
+    const dialog = el('dialog', {class:'delete-dialog', 'aria-labelledby':'delete-title'});
+    const error = el('p', {class:'error', role:'alert'});
+    const cancel = btn('Отмена', () => dialog.close());
+    const remove = btn('Удалить чат', async () => {
+        remove.disabled = cancel.disabled = true;
+        error.textContent = '';
+        try {
+            await api('/chats/'+chat.id, 'DELETE');
+        } catch (failure) {
+            error.textContent = failure.message;
+            remove.disabled = cancel.disabled = false;
+            return;
+        }
+        dialog.close();
+        await onRemoved();
+    }, 'primary');
+    dialog.addEventListener('cancel', event => { if (remove.disabled) event.preventDefault(); });
+    dialog.addEventListener('close', () => dialog.remove(), {once:true});
+    dialog.append(el('div', {class:'dialog-icon'}, icon('trash')),
+        el('h2', {id:'delete-title'}, 'Удалить диалог?'),
+        el('strong', {class:'dialog-chat-title'}, chat.title),
+        txt(message), error, el('div', {class:'row dialog-actions'}, cancel, remove));
+    root.append(dialog);
+    dialog.showModal();
+    cancel.focus();
+}
+
+async function render() {
+    const version = ++renderVersion;
+    disposeComposer();
+    disposeComposer = () => {};
+    clearInterval(poll);
+    const current = () => renderVersion === version;
+    const chatId = active;
+    const history = el('nav', {class:'history', 'aria-label':'История чатов'});
+    const threadTitle = el('b', {class:'thread-title'});
+
+    function drawHistory() {
+        const groups = [['Диалоги с ИИ', false], ['Проектные чаты', true]];
+        const sections = groups.map(([label, shared]) => {
+            const rows = chats.filter(chat => (chat.kind === 'project') === shared).map(chat => {
+                const isActive = chat.id === active && view === 'chat';
+                const open = btn(chat.title, wrap(() => openChat(chat.id)), 'chat-link');
+                if (isActive) open.setAttribute('aria-current', 'page');
+                const remove = shared ? null : iconButton('trash', 'Удалить чат: '+chat.title, () => {
+                    showDeleteChat(chat, wrap(async () => {
+                        refreshVersion++;
+                        chatDrafts.delete(chat.id);
+                        chats = chats.filter(item => item.id !== chat.id);
+                        if (active === chat.id && view === 'chat') {
+                            active = chats[0]?.id || null;
+                            await render();
+                        } else if (current()) {
+                            drawHistory();
+                            history.querySelector('[aria-current="page"]')?.focus();
+                        }
+                    }));
+                }, 'delete-chat');
+                return el('div', {class:'chat-row'+(isActive ? ' active' : '')}, open, remove);
+            });
+            return el('div', {class:'chat-group'}, el('small', {}, label), ...rows);
+        });
+        history.replaceChildren(...sections);
+        threadTitle.textContent = chats.find(chat => chat.id === chatId)?.title || 'Диалоги';
+        threadTitle.title = threadTitle.textContent;
+    }
+
+    const profileAction = wrap(async () => { view = 'profile'; await render(); });
+    const close = iconButton('close', 'Закрыть список чатов', () => toggleDrawer(false), 'mobile drawer-close');
+    const side = el('aside', {class:'side', id:'chat-drawer'},
+        el('div', {class:'side-heading'}, brand(), close),
+        iconButton('plus', 'Новый чат', wrap(newChat), 'new-chat', true),
+        history,
+        btn(me.name+' · Мой профиль'+(deals.some(isIncomingDeal)?' • новое согласование':''), profileAction, 'account-link'));
+    const backdrop = btn('Закрыть список чатов', () => toggleDrawer(false), 'drawer-backdrop');
+    backdrop.tabIndex = -1;
+    backdrop.setAttribute('aria-hidden', 'true');
+    const drawer = iconButton('menu', 'Список чатов', () => toggleDrawer(true), 'mobile menu-toggle');
+    drawer.setAttribute('aria-controls', side.id);
+    drawer.setAttribute('aria-expanded', 'false');
+    function toggleDrawer(open) {
+        const wasOpen = side.classList.contains('open');
+        side.classList.toggle('open', open);
+        drawer.setAttribute('aria-expanded', String(open));
+        if (open) close.focus();
+        else if (wasOpen) drawer.focus();
+    }
+    side.addEventListener('keydown', event => { if (event.key === 'Escape') toggleDrawer(false); });
+    const main = el('div', {class:'main'});
+    const inner = el('div', {class:'inner'});
+    main.append(inner);
+    const inChat = view === 'chat';
+    const privateChat = inChat && chats.some(chat => chat.id === chatId && chat.kind !== 'project');
+    const mascotHost = privateChat ? btn('Привет, BizAI', () => {}, 'mascot-host') : null;
+    if (mascotHost) {
+        mascotHost.setAttribute('aria-label', 'Поздороваться с BizAI');
+        mascotHost.title = 'Поздороваться с BizAI';
+        mascotHost.replaceChildren();
+    }
+    const title = el('div', {class:'top-label'},
+        inChat ? threadTitle : el('b', {}, 'Мой профиль'),
+        privateChat && !health?.ai_configured ? el('small', {}, health?.local_demo ? 'Демо' : 'AI не подключён') : null);
+    const identity = el('div', {class:'assistant-identity'}, drawer, title);
+    const theme = themeButton();
+    const profileButton = iconButton('profile', inChat ? 'Профиль' : 'Вернуться в чат', wrap(async () => {
+        view = view === 'profile' ? 'chat' : 'profile';
+        await render();
+    }), 'top-profile');
+    profileButton.setAttribute('aria-pressed', String(!inChat));
+    const topActions = el('div', {class:'top-actions'}, theme, profileButton);
+    const top = el('header', {class:'top'}, identity, el('div', {class:'thread-illustration', 'aria-hidden':'true'}), topActions);
+    const workArea = el('section', {class:privateChat ? 'work has-mascot' : 'work'}, top, main);
+    root.replaceChildren(el('div', {class:'shell'}, side, backdrop, workArea));
+    drawHistory();
+    showTelegramPairing();
+    inner.append(el('div', {id:'error', class:'error', role:'alert'}));
+    if (!inChat) { await profile(inner); return; }
+    if (!chatId) {
+        inner.append(el('div', {class:'welcome'}, el('h1', {}, 'Начнём?'),
+            iconButton('plus', 'Новый чат', wrap(newChat), 'primary', true)));
+        return;
+    }
+
+    const mascot = mascotHost && window.BizAI ? new BizAI(mascotHost) : null;
+    const voice = privateChat ? chatVoice(chatId, mascot) : null;
+    const disposeMascot = mascot ? makeMascotInteractive(mascotHost, mascot) : () => {};
+    let disposeInputs = () => {};
+    function dispose() {
+        disposeInputs();
+        voice?.dispose();
+        disposeMascot();
+        mascot?.destroy();
+        window.removeEventListener('pagehide', dispose);
+    }
+    disposeComposer = dispose;
+    window.addEventListener('pagehide', dispose);
+
+    const data = await api('/chats/'+chatId+'/messages');
+    if (!current()) return;
+    if (voice && health?.speech_enabled) topActions.prepend(voice.auto);
+    const initialReply = data.messages.slice().reverse().find(message => message.role === 'assistant');
+    if (initialReply) voice?.remember(initialReply.id);
+    const welcome = el('div', {class:privateChat ? 'welcome welcome-card' : 'welcome'}, el('div', {class:'welcome-copy'},
+        el('h1', {}, data.chat.kind==='scoring' ? 'Что умеет ваша команда?' :
+            data.chat.kind==='project' ? 'Обсудите проект' : 'Что хотите улучшить в бизнесе?'),
+        txt(data.chat.kind === 'project' ? 'Сообщения видны участникам проекта.'
+            : 'Начните с конкретного примера. BizAI задаст уточняющий вопрос.')));
+    if (privateChat) {
+        const prompts = data.chat.kind === 'scoring'
+            ? [['Рассказать о команде', 'Наша команда занимается…'], ['Описать кейс', 'Один из наших проектов — …']]
+            : [['Описать процесс', 'Сейчас мы…'], ['Поставить цель', 'Хотим сократить…']];
+        welcome.append(el('div', {class:'starter-actions'},
+            ...prompts.map(([label, draft]) => {
+                const action = btn(label, () => inputs.prefill(draft), 'starter-action');
+                action.append(icon('arrow'));
+                return action;
+            })));
+    }
+    const list = el('div', {class:'messages', role:'log', 'aria-label':'Сообщения чата', 'aria-live':'off', 'aria-relevant':'additions'});
+    const details = el('div', {class:'chat-details'});
+    inner.append(welcome, list, details);
+    const seen = new Set();
+
+    function bubble(message, fresh) {
+        const item = el('article', {class:'bubble '+(message.mine ? 'mine' : 'other')+(fresh ? ' fresh' : '')},
+            el('small', {class:'message-name'}, message.mine ? 'Вы' : message.role==='assistant' ? 'BizAI' : 'Собеседник'),
+            el('div', {class:'message-text'}, message.text),
+            message.role === 'assistant' && health?.speech_enabled ? voice?.buttons(message.id) : null);
+        return item;
+    }
+    function append(messages, fresh = false) {
+        const added = [];
+        for (const message of messages) {
+            if (seen.has(message.id)) continue;
+            seen.add(message.id);
+            const item = bubble(message, fresh);
+            list.append(item);
+            added.push(item);
+        }
+        welcome.hidden = !!list.childElementCount;
+        return added;
+    }
+
+    function scroll(fresh = false) {
+        main.scrollTo({top:main.scrollHeight, behavior:fresh && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant'});
+    }
+    let pendingBubble = null;
+    function preview(text) {
+        pendingBubble = bubble({text, mine:true}, true);
+        list.append(pendingBubble);
+        welcome.hidden = true;
+        pendingBubble.scrollIntoView({
+            block:'nearest', behavior:matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+        });
+    }
+    function clearPreview() {
+        pendingBubble?.remove();
+        pendingBubble = null;
+        welcome.hidden = !!list.childElementCount;
+    }
+    async function sent(result) {
+        const userMessage = result.messages.find(message => message.mine);
+        if (pendingBubble && userMessage && !seen.has(userMessage.id)) {
+            seen.add(userMessage.id);
+            pendingBubble = null;
+        } else clearPreview();
+        const newItems = append(result.messages, true);
+        const reply = result.messages.find(message => message.role === 'assistant');
+        if (reply && newItems.length) voice?.reply(reply.id);
+        // Keep the new exchange in view even when a generated draft follows it.
+        if (newItems.length) newItems.at(-1).scrollIntoView({
+            block:'nearest', behavior:matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+        });
+        try {
+            const [latest] = await Promise.all([api('/chats/'+chatId+'/messages'), refresh()]);
+            if (!current()) return;
+            drawHistory();
+            await showDetails(latest.chat);
+        } catch {
+            // The committed messages are already visible. The next chat load refreshes the cards.
+        }
+    }
+
+    async function showDetails(chat) {
+        if (chat.kind === 'project') return;
+        let existing = null;
+        if (chat.kind === 'diagnostic') existing = (await api('/projects')).find(project => project.chat_id === chat.id);
+        if (!current()) return;
+        details.replaceChildren();
+        const context = chat.context;
+        if (existing && context.passport) details.append(projectCard(existing, context, inner));
+        if (chat.kind === 'scoring' && context.provider) {
+            details.append(panel('Черновик профиля', readable(context.provider, PROVIDER_FIELDS),
+                draftSources(context, PROVIDER_FIELDS), completenessCard(chat.profile_completeness),
+                btn('Сохранить профиль', wrap(async () => {
+                    me = await api('/me/provider-profile', 'PUT', context.provider);
+                    alert('Профиль сохранён как заявленный');
+                }), 'primary')));
+        }
+        if (chat.kind === 'diagnostic' && me.role === 'customer' && (!existing || existing.status === 'draft')) {
+            details.append(editDetails('Заполнить / уточнить задачу вручную', existing?.passport || {}, PASSPORT_FIELDS, async value => {
+                await api('/chats/'+chat.id+'/passport?version='+(existing?.version ?? 0), 'PUT', value);
+                await render();
+            }));
+        }
+        if (chat.kind === 'scoring' && me.role === 'provider') {
+            details.append(editDetails('Заполнить профиль вручную', context.provider || me.profile || {}, PROVIDER_FIELDS, async value => {
+                me = await api('/me/provider-profile', 'PUT', value);
+                await render();
+            }));
+        }
+    }
+
+    append(data.messages);
+    list.setAttribute('aria-live', 'polite');
+    const inputs = chatComposer(data.chat, {sent, preview, clearPreview, voice});
+    disposeInputs = inputs.dispose;
+    const compose = el('div', {class:'dock-inner'}, voice?.status, inputs.status, inputs.retry, inputs.review,
+        el('div', {class:'composer'}, inputs.textarea, el('div', {class:'composer-actions'}, inputs.tools, inputs.send)),
+        el('small', {class:'keyboard-hint'}, el('kbd', {}, 'Shift'), ' + ', el('kbd', {}, 'Enter'), ' — новая строка'));
+    workArea.append(el('div', {class:'composer-dock'}, el('div', {class:'dock-layout'}, mascotHost, compose)));
+    if (data.chat.kind === 'project') {
+        const terms = termsPanel(chatId), pilot = pilotPanel(chatId);
+        details.append(terms.node, pilot.node);
+        const refreshPanels = () => Promise.all([terms.refresh(), pilot.refresh()]);
+        refreshPanels().catch(error => { if (current()) showError(error); });
+        poll = setInterval(async () => {
+            if (!current()) return;
+            try {
+                const fresh = await api('/chats/'+chatId+'/messages');
+                if (!current()) return;
+                const atEnd = main.scrollHeight - main.scrollTop - main.clientHeight < 100;
+                if (append(fresh.messages, true).length && atEnd) scroll(true);
+                await refreshPanels();
+            } catch {}
+        }, 3000);
+    } else await showDetails(data.chat);
+    if (current()) scroll();
+}
 const PASSPORT_FIELDS=[['industry','Отрасль'],['process','Текущий процесс'],['pain','Проблема'],['baseline','Исходные показатели'],['goal','Цель'],['kpi','KPI (по одному на строку)','list'],['data','Данные'],['constraints','Ограничения'],['budget_rub','Бюджет пилота, ₽','number'],['deadline_days','Срок, дней','number'],['skills','Компетенции (по одной на строку)','list'],['hypotheses','Гипотезы (по одной на строку)','list'],['route','Маршрут',['unknown','buy','adapt','build','non_ai']]];
 const PROVIDER_FIELDS=[['company','Название компании / команды'],['kind','Тип',['company','individual','talent']],['skills','Навыки (по одному на строку)','list'],['industries','Отрасли (по одной на строку)','list'],['products','Продукты (по одному на строку)','list'],['evidence','Портфолио (по одной записи на строку)','list'],['limitations','Ограничения'],['price_min_rub','Пилот от, ₽','number'],['available_days','Старт через дней','number'],['free_poc','Добровольно готов к бесплатному PoC','bool']];
 const REQUIREMENT_FIELDS = [
@@ -124,6 +547,344 @@ const DEAL_FIELDS = [
     ['data_mode','Режим данных для Talent',[null,'synthetic','deidentified']], ['usage_rights','Права использования результата',1000],
     ['acceptance','Правила приёмки',1000], ['metrics','KPI',{fields:METRIC_FIELDS,max:10}]
 ];
+
+const photoRetryDelays = [2, 5, 10, 10, 15, 15, 20, 20, 25, 30];
+
+function waitForRetry(seconds, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        const abort = () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', abort);
+            resolve();
+        }, seconds * 1000);
+        signal.addEventListener('abort', abort, {once:true});
+    });
+}
+
+async function extractText(chatId, kind, file, mime, signal) {
+    const url = '/api/chats/'+chatId+'/attachments/'+kind;
+    for (let attempt = 0; ; attempt++) {
+        let delay = 0;
+        try {
+            const response = await fetch(url, {
+                method:'POST', headers:{'Content-Type':mime, 'X-BizIT-Request':'1'}, body:file, signal
+            });
+            const result = await response.json().catch(() => null);
+            if (response.ok && typeof result?.text === 'string') return result;
+            const retryable = result?.retryable ?? (
+                !result?.detail && [408, 429, 500, 502, 503, 504].includes(response.status)
+            );
+            if (kind !== 'photo' || !retryable) {
+                const error = new Error(typeof result?.detail === 'string' ? result.detail : 'Не удалось обработать файл.');
+                error.retryable = result?.retryable === true;
+                throw error;
+            }
+            delay = result?.retry_after || 0;
+        } catch (error) {
+            if (kind !== 'photo' || signal.aborted || !(error instanceof TypeError)) throw error;
+        }
+        if (attempt === photoRetryDelays.length || delay > 120) {
+            throw new Error('Временно не удалось распознать фото. Попробуйте позже.');
+        }
+        await waitForRetry(Math.max(photoRetryDelays[attempt], delay), signal);
+    }
+}
+
+const messageRetryDelays = [1, 2, 4, 8, 12, 16, 24];
+
+async function submitMessage(chatId, draft, signal) {
+    const url = '/api/chats/'+chatId+'/messages';
+    for (let attempt = 0; ; attempt++) {
+        let delay = 0;
+        try {
+            const response = await fetch(url, {
+                method:'POST', headers:{'Content-Type':'application/json', 'X-BizIT-Request':'1'},
+                body:JSON.stringify(draft), signal
+            });
+            const result = await response.json().catch(() => null);
+            if (response.ok && Array.isArray(result?.messages)) return result;
+            const retryable = result?.retryable ?? (
+                !result?.detail && [200, 408, 425, 429, 500, 502, 503, 504].includes(response.status)
+            );
+            if (!retryable) throw new Error(typeof result?.detail === 'string' ? result.detail : 'Проверьте текст сообщения.');
+            delay = result?.retry_after || 0;
+        } catch (error) {
+            if (signal.aborted || !(error instanceof TypeError)) throw error;
+        }
+        if (attempt === messageRetryDelays.length || delay > 30) {
+            throw new Error('Не удалось отправить сообщение. Текст сохранён в поле ввода.');
+        }
+        await waitForRetry(Math.max(delay, messageRetryDelays[attempt]), signal);
+    }
+}
+
+function chatComposer(chat, {sent, preview, clearPreview, voice}) {
+    const textarea = el('textarea', {placeholder:'Сообщение…','aria-label':'Сообщение',maxlength:12000});
+    const lifetime = new AbortController();
+    let processing = false, sendPending = false, recording = null, failedVoice = null;
+    textarea.value = chatDrafts.get(chat.id)?.text || '';
+    textarea.addEventListener('input', () => {
+        if (textarea.value) chatDrafts.set(chat.id, {text:textarea.value});
+        else chatDrafts.delete(chat.id);
+        updateControls();
+    });
+    const send = iconButton('send', 'Отправить', async () => {
+        const text = textarea.value;
+        if (sendPending || processing || recording || !text.trim()) return;
+        const saved = chatDrafts.get(chat.id);
+        const draft = {text, request_id:saved?.text === text && saved.request_id || crypto.randomUUID()};
+        chatDrafts.set(chat.id, draft);
+        sendPending = true;
+        setStatus(chat.kind === 'project' ? 'Отправляем…' : 'Готовим ответ…');
+        voice?.unlockIfAutomatic();
+        voice?.setWork('message', true);
+        preview(text);
+        updateControls();
+        try {
+            const result = await submitMessage(chat.id, draft, lifetime.signal);
+            if (chatDrafts.get(chat.id) === draft) chatDrafts.delete(chat.id);
+            if (!lifetime.signal.aborted) {
+                textarea.value = '';
+                setStatus('');
+                voice?.setWork('message', false);
+                await sent(result);
+            }
+        } catch (error) {
+            if (!lifetime.signal.aborted) {
+                clearPreview();
+                setStatus(error.message);
+            }
+        } finally {
+            sendPending = false;
+            if (!lifetime.signal.aborted) {
+                voice?.setWork('message', false);
+                updateControls();
+            }
+        }
+    }, 'primary send-button');
+    textarea.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            send.click();
+        }
+    });
+
+    const status = el('div', {role:'status', class:'foot'});
+    status.hidden = true;
+    const retry = btn('Повторить расшифровку', () => {
+        if (failedVoice && !processing && !recording && !sendPending) {
+            processFile('voice', failedVoice.file, failedVoice.mime);
+        }
+    }, 'retry-voice');
+    retry.hidden = true;
+    const review = el('textarea', {'aria-label':'Распознанный текст'});
+    const reviewPanel = el('div', {class:'review-panel'}, review, btn('Добавить в сообщение', () => {
+        if (insertText(review.value)) {
+            review.value = '';
+            reviewPanel.hidden = true;
+            setStatus('Проверьте текст перед отправкой.');
+        } else {
+            setStatus('Сократите текст до 12 000 символов вместе с сообщением.');
+        }
+    }), btn('Убрать', () => {
+        review.value = '';
+        reviewPanel.hidden = true;
+        setStatus('');
+    }));
+    reviewPanel.hidden = true;
+
+    function setStatus(text) {
+        status.textContent = text;
+        status.hidden = !text;
+    }
+
+    function insertText(text) {
+        const combined = [textarea.value.trim(), text.trim()].filter(Boolean).join('\n\n');
+        if (Array.from(combined).length > 12000) return false;
+        textarea.value = combined;
+        chatDrafts.set(chat.id, {text:combined});
+        textarea.focus();
+        return true;
+    }
+
+    async function processFile(kind, file, mime) {
+        failedVoice = null;
+        processing = true;
+        voice?.setWork('attachment', true);
+        updateControls();
+        const labels = {pdf:'Извлекаем текст…', photo:'Распознаём фото…', voice:'Расшифровываем запись…'};
+        setStatus(labels[kind]);
+        try {
+            const result = await extractText(chat.id, kind, file, mime, lifetime.signal);
+            if (lifetime.signal.aborted) return;
+            if (insertText(result.text)) {
+                setStatus(['Проверьте текст перед отправкой.', result.note].filter(Boolean).join(' '));
+            } else {
+                review.value = result.text;
+                reviewPanel.hidden = false;
+                setStatus('Сократите распознанный текст перед добавлением в сообщение.');
+                review.focus();
+            }
+        } catch (error) {
+            if (!lifetime.signal.aborted) {
+                if (kind === 'voice' && (error.retryable || error instanceof TypeError)) failedVoice = {file, mime};
+                setStatus(error instanceof TypeError ? 'Связь прервалась.' : error.message);
+            }
+        } finally {
+            processing = false;
+            if (!lifetime.signal.aborted) {
+                voice?.setWork('attachment', false);
+                updateControls();
+            }
+        }
+    }
+
+    function fileButton(label, kind, accept) {
+        const input = el('input', {type:'file', accept});
+        input.hidden = true;
+        input.addEventListener('change', () => {
+            const file = input.files[0];
+            input.value = '';
+            if (!file || processing || sendPending || recording) return;
+            const extension = file.name.split('.').pop().toLowerCase();
+            const types = {
+                pdf:'application/pdf', jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png',
+                webp:'image/webp', webm:'audio/webm', mp4:'audio/mp4', m4a:'audio/mp4',
+                ogg:'audio/ogg', wav:'audio/wav', mp3:'audio/mpeg', flac:'audio/flac'
+            };
+            const selectedKind = kind === 'file' ? (extension === 'pdf' ? 'pdf' : 'voice') : kind;
+            const limit = {pdf:10, photo:8, voice:5}[selectedKind];
+            if (!file.size || file.size > limit * 1024 ** 2) {
+                setStatus('Файл пуст или больше '+limit+' МБ.');
+                return;
+            }
+            processFile(selectedKind, file, types[extension] || file.type);
+        });
+        return [iconButton(kind === 'photo' ? 'photo' : 'file', label, () => input.click(), 'tool', true), input];
+    }
+
+    function release(session) {
+        clearTimeout(session.timer);
+        session.stream?.getTracks().forEach(track => track.stop());
+    }
+
+    const mic = iconButton('mic', 'Голос', async () => {
+        if (recording?.recorder?.state === 'recording') {
+            recording.recorder.stop();
+            updateControls();
+            return;
+        }
+        if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+            setStatus('Запись недоступна в этом браузере. Можно загрузить аудиофайл.');
+            return;
+        }
+        const session = {chunks:[]};
+        failedVoice = null;
+        recording = session;
+        updateControls();
+        setStatus('Разрешите доступ к микрофону.');
+        try {
+            session.stream = await navigator.mediaDevices.getUserMedia({audio:true});
+            if (recording !== session) {
+                release(session);
+                return;
+            }
+            const formats = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
+            const mimeType = formats.find(type => MediaRecorder.isTypeSupported(type));
+            const recorder = new MediaRecorder(session.stream, mimeType ? {mimeType} : {});
+            session.recorder = recorder;
+            recorder.addEventListener('dataavailable', event => session.chunks.push(event.data));
+            recorder.addEventListener('error', () => {
+                if (recording === session) cancelRecording('Не удалось записать звук.');
+            });
+            recorder.addEventListener('stop', () => {
+                release(session);
+                if (recording !== session) return;
+                recording = null;
+                const audio = new Blob(session.chunks, {type:session.chunks.find(part => part.type)?.type || recorder.mimeType});
+                if (session.limitReached) {
+                    session.audio = audio;
+                    recording = session;
+                    setStatus('Достигнут лимит в одну минуту. Расшифруйте или отмените запись.');
+                    updateControls();
+                    return;
+                }
+                processAudio(audio);
+            });
+            recorder.start();
+            session.timer = setTimeout(() => {
+                session.limitReached = true;
+                if (recorder.state === 'recording') recorder.stop();
+            }, 60000);
+            setStatus('Идёт запись.');
+            updateControls();
+        } catch {
+            if (recording === session) cancelRecording('Микрофон недоступен. Проверьте разрешение или загрузите аудиофайл.');
+        }
+    }, 'tool', true);
+
+    function processAudio(audio) {
+        recording = null;
+        if (!audio.size || audio.size > 5 * 1024 ** 2) {
+            setStatus('Запись пуста или больше 5 МБ.');
+            updateControls();
+            return;
+        }
+        processFile('voice', audio, audio.type.split(';')[0]);
+    }
+
+    function cancelRecording(message = '') {
+        const session = recording;
+        recording = null;
+        if (session?.recorder?.state === 'recording') session.recorder.stop();
+        if (session) release(session);
+        setStatus(message);
+        updateControls();
+    }
+
+    const cancelVoice = btn('Отменить запись', () => cancelRecording('Запись отменена.'));
+    const transcribe = btn('Расшифровать', () => processAudio(recording.audio));
+    const [file, fileInput] = fileButton('PDF / аудио', 'file', '.pdf,.webm,.mp4,.m4a,.ogg,.wav,.mp3,.flac');
+    const [photo, photoInput] = fileButton('Фото', 'photo', '.jpg,.jpeg,.png,.webp');
+    function updateControls() {
+        textarea.readOnly = sendPending;
+        const isRecording = recording?.recorder?.state === 'recording';
+        const locked = processing || sendPending || !!recording;
+        file.disabled = photo.disabled = retry.disabled = locked;
+        send.disabled = locked || !textarea.value.trim();
+        retry.hidden = !failedVoice;
+        mic.classList.toggle('is-recording', !!isRecording);
+        mic.disabled = processing || sendPending || (!!recording && !isRecording);
+        const micLabel = isRecording ? 'Стоп и расшифровать' : 'Голос';
+        mic.setAttribute('aria-label', micLabel);
+        mic.title = micLabel;
+        mic.querySelector('span').textContent = micLabel;
+        voice?.setMic(!!recording, !!isRecording);
+        mic.hidden = !!recording?.audio;
+        cancelVoice.hidden = !recording;
+        transcribe.hidden = !recording?.audio;
+    }
+    function dispose() {
+        lifetime.abort();
+        if (recording) cancelRecording();
+    }
+    updateControls();
+
+    const tools = chat.kind === 'project' ? null : el('div', {class:'attachment-tools'},
+        file, fileInput, mic, cancelVoice, transcribe, photo, photoInput);
+    return {textarea, send, tools, status, retry, review:reviewPanel, dispose, prefill(text) {
+        if (!textarea.value.trim() && !textarea.readOnly) {
+            textarea.value = text;
+            textarea.dispatchEvent(new Event('input'));
+        }
+        textarea.focus();
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }};
+}
 
 function termsPanel(chatId) {
     const endpoint = '/chats/'+chatId+'/terms';
@@ -636,6 +1397,7 @@ async function profile(inner) {
     const customer = me.role === 'customer';
     const fields = customer ? BUSINESS_FIELDS : PROVIDER_FIELDS;
     const xp = customer ? null : await api('/me/xp');
+    const telegramSection = await telegramProfile();
     const updateProfile = async value => {
         const body = customer ? Object.fromEntries(fields.map(([key]) => [key, value[key] ?? ''])) : value;
         me = await api(customer ? '/me/business-profile' : '/me/provider-profile', 'PUT', body);
@@ -662,7 +1424,7 @@ async function profile(inner) {
             el('div', {id:'profile-status', role:'status'})),
         panel(invitationTitle, ...(projects.length ? projects : [txt('Откликов и приглашений пока нет.')])),
         customer ? null : opportunitiesPanel(), xp ? xpPanel(xp) : null, registrySearch(),
-        btn('Выйти', wrap(logout)));
+        telegramSection, btn('Выйти', wrap(logout)));
 }
 
 (async()=>{try{health=await api('/health')}catch{}try{me=await api('/me')}catch{}try{await start()}catch(e){showError(e)}})();

@@ -29,12 +29,15 @@ def build_context(kind, stored, project=None):
     }
 
 
-def manual_passport(passport):
-    return {
+def manual_passport(passport, stored=None):
+    data = {
         'passport': passport,
         'source': 'manual',
         'field_sources': {field: 'manual' for field, value in passport.items() if known(value)},
     }
+    if stored and 'conversation' in stored:
+        data['conversation'] = stored['conversation']
+    return data
 
 
 def merge_draft(snapshot, key, patch):

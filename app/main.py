@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 import json
 from secrets import token_urlsafe
@@ -10,14 +11,15 @@ from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select, update, func, or_
+from starlette.concurrency import run_in_threadpool
+from sqlalchemy import delete, select, update, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
-from app import config, models as m, schemas as s
+from app import config, models as m, schemas as s, telegram
 from app.db import Base, SessionLocal, engine, get_db
-from app.services import assessment, auth, context, deals as deal_policy, llm, matching, pilots, registry
+from app.services import assessment, attachments, auth, context, deals as deal_policy, llm, matching, pilots, registry, tts
 from app.services.auth import COOKIE, digest, get_user
 from app.sandbox import router as sandbox_router
 
@@ -26,11 +28,20 @@ async def lifespan(app):
     Base.metadata.create_all(engine) # starter only; replace with Alembic before production
     with SessionLocal() as db:
         registry.import_catalog(db)
-    yield
+    bot_settings = telegram.settings()
+    worker = asyncio.create_task(telegram.run(bot_settings)) if bot_settings else None
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 app=FastAPI(title='BizIT starter',lifespan=lifespan, docs_url='/docs' if config.APP_ENV=='development' else None, redoc_url=None, openapi_url='/openapi.json' if config.APP_ENV=='development' else None)
 static=Path(__file__).parent/'static'
 app.mount('/static',StaticFiles(directory=static),name='static')
 app.include_router(sandbox_router)
+app.include_router(telegram.router)
 ph=PasswordHasher()
 DUMMY_PASSWORD_HASH = ph.hash(token_urlsafe(32))
 log=logging.getLogger('uvicorn.error')
@@ -53,7 +64,7 @@ async def safety(request,call_next):
         log.warning('request_id=%s method=%s status=%s duration_ms=%.0f',rid,request.method,r.status_code,(perf_counter()-started)*1000)
     r.headers['X-Content-Type-Options']='nosniff'
     r.headers['X-Frame-Options']='DENY'
-    r.headers['Content-Security-Policy']="default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    r.headers['Content-Security-Policy']="default-src 'self'; style-src 'self'; script-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
     # Swagger uses its standard CDN assets and inline initialization; scope this exception to local development docs.
     if config.APP_ENV=='development' and request.url.path=='/docs':
         r.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; img-src 'self' data: https://fastapi.tiangolo.com; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
@@ -62,7 +73,7 @@ async def safety(request,call_next):
 @app.get('/')
 def index(): return FileResponse(static/'index.html')
 @app.get('/api/health')
-def health(): return {'status':'ok','ai_configured':llm.configured(),'model':config.POLZA_MODEL,'stage':'starter','local_demo':config.BIZIT_LOCAL_DEMO}
+def health(): return {'status':'ok','ai_configured':llm.configured(),'speech_enabled':speech_enabled(),'telegram_enabled':bool(telegram.settings()),'stage':'starter','local_demo':config.BIZIT_LOCAL_DEMO}
 def public_user(u, db):
     profile = {}
     if u.role == 'provider':
@@ -126,10 +137,14 @@ def visible_chat_kinds(role):
 
 def member(db,u,cid):
     c=db.get(m.Chat,cid)
-    if not c or c.kind not in visible_chat_kinds(u.role) or not db.get(m.ChatMember,(cid,u.id)): raise HTTPException(404,'Чат не найден')
+    if (not c or c.kind not in visible_chat_kinds(u.role)
+        or (c.kind != 'project' and c.owner_id != u.id)
+        or not db.get(m.ChatMember, (cid, u.id))):
+        raise HTTPException(404, 'Чат не найден')
     return c
 def chat_out(c):
-    data = {'id':c.id,'title':c.title,'kind':c.kind,'context':c.context}
+    data = {'id':c.id,'title':c.title,'kind':c.kind,
+            'context':{key: value for key, value in c.context.items() if key != 'conversation'}}
     if c.kind == 'scoring':
         data['profile_completeness'] = assessment.provider_completeness(c.context.get('provider', {}))
     return data
@@ -172,78 +187,332 @@ def snapshot_project(db, project):
 @app.get('/api/chats')
 def chats(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     query = select(m.Chat).join(m.ChatMember).where(
-        m.ChatMember.user_id == u.id, m.Chat.kind.in_(visible_chat_kinds(u.role))
+        m.ChatMember.user_id == u.id, m.Chat.kind.in_(visible_chat_kinds(u.role)),
+        or_(m.Chat.kind == 'project', m.Chat.owner_id == u.id)
     ).order_by(m.Chat.created_at.desc())
     return [chat_out(c) for c in db.scalars(query)]
-@app.post('/api/chats',status_code=201)
-def create_chat(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    if u.role not in ('customer','provider'): raise HTTPException(409,'Выберите роль')
-    kind='diagnostic' if u.role=='customer' else 'scoring'
-    c=m.Chat(owner_id=u.id,kind=kind,title='Новая задача' if kind=='diagnostic' else 'Профиль исполнителя',context={})
-    db.add(c); db.flush(); db.add(m.ChatMember(chat_id=c.id,user_id=u.id)); db.commit(); return chat_out(c)
+def create_owned_chat(user, db, chat_id=None):
+    if user.role not in ('customer', 'provider'):
+        raise HTTPException(409, 'Выберите роль на сайте')
+    kind = 'diagnostic' if user.role == 'customer' else 'scoring'
+    if chat_id:
+        existing = db.get(m.Chat, chat_id)
+        if existing:
+            return member(db, user, chat_id)
+    chat = m.Chat(id=chat_id or str(uuid4()), owner_id=user.id, kind=kind,
+                  title='Новая задача' if kind == 'diagnostic' else 'Профиль исполнителя', context={})
+    db.add(chat)
+    db.flush()
+    db.add(m.ChatMember(chat_id=chat.id, user_id=user.id))
+    return chat
+
+
+@app.post('/api/chats', status_code=201)
+def create_chat(u: m.User = Depends(get_user), db: DBSession = Depends(get_db)):
+    chat = create_owned_chat(u, db)
+    db.commit()
+    return chat_out(chat)
+@app.delete('/api/chats/{cid}', status_code=204)
+def delete_chat(cid: str, u: m.User = Depends(get_user), db: DBSession = Depends(get_db)):
+    chat = member(db, u, cid)
+    if chat.kind == 'project':
+        raise HTTPException(409, 'Общий проектный чат нельзя удалить из AI-истории.')
+    lock_chat(db, cid)
+    chat = db.get(m.Chat, cid, populate_existing=True)
+    if not chat or chat.kind not in visible_chat_kinds(u.role):
+        raise HTTPException(404, 'Чат не найден')
+    project = db.scalar(select(m.Project).where(m.Project.chat_id == cid))
+    db.execute(delete(m.Message).where(m.Message.chat_id == cid))
+    db.execute(delete(m.ChatMember).where(m.ChatMember.chat_id == cid))
+    if project:
+        # Older databases require a chat FK on a project. Move business state off the deleted ID.
+        anchor = m.Chat(owner_id=u.id, kind='deleted', title='Связанная задача',
+                        context={key: value for key, value in chat.context.items() if key != 'conversation'})
+        db.add(anchor)
+        db.flush()
+        project.chat_id = anchor.id
+        db.flush()
+    db.delete(chat)
+    db.commit()
+
+
 @app.get('/api/chats/{cid}/messages')
 def messages(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
     msgs=db.scalars(select(m.Message).where(m.Message.chat_id==cid).order_by(m.Message.created_at,m.Message.id)).all()
-    return {'chat':chat_out(c),'messages':[{'id':x.id,'role':x.role,'text':x.text,'mine':x.author_id==u.id,'created_at':x.created_at.isoformat()+'Z'} for x in msgs]}
+    return {'chat':chat_out(c),'messages':[message_out(x, u.id) for x in msgs]}
+
+
+def message_out(message, user_id):
+    return {'id': message.id, 'role': message.role, 'text': message.text,
+            'mine': message.author_id == user_id, 'created_at': message.created_at.isoformat() + 'Z'}
+
+
+def lock_member(db, user, cid):
+    # Take the account lock before the chat lock everywhere that reserves an external call.
+    db.execute(update(m.User).where(m.User.id == user.id).values(name=m.User.name))
+    db.refresh(user)
+    lock_chat(db, cid)
+    db.get(m.Chat, cid, populate_existing=True)
+    return member(db, user, cid)
+
+
+def charge_ai_call(db, user, model):
+    if not llm.configured():
+        raise HTTPException(503, 'AI не подключён. Проверьте локальные настройки.')
+    count = db.scalar(select(func.count()).select_from(m.AIUsage).where(
+        m.AIUsage.user_id == user.id, m.AIUsage.created_at >= m.now() - timedelta(days=1)
+    ))
+    if count >= config.AI_DAILY_CALL_LIMIT:
+        raise HTTPException(429, 'Достигнут лимит AI-запросов за последние 24 часа')
+    usage = m.AIUsage(user_id=user.id, model=model, status='pending')
+    db.add(usage)
+    return usage
+
+
+async def transcribe_voice(db, user, cid, data, mime):
+    primary = config.POLZA_STT_MODEL
+    if not primary:
+        raise HTTPException(503, 'Расшифровка отключена в локальных настройках.')
+    routes = dict.fromkeys(filter(None, (primary, config.POLZA_STT_FALLBACK_MODEL)))
+    for model in routes:
+        lock_member(db, user, cid)
+        usage = charge_ai_call(db, user, model)
+        db.commit()
+        try:
+            result = await attachments.transcribe(data, mime, model=model)
+        except attachments.VoiceError as error:
+            usage.status = 'error'
+            db.commit()
+            if error.allow_fallback and model == primary and len(routes) > 1:
+                continue
+            return JSONResponse({'detail': str(error), 'retryable': error.retryable}, status_code=error.status)
+        usage.status = 'ok'
+        db.commit()
+        return result
+
+
+@app.post('/api/chats/{cid}/attachments/{kind}')
+async def extract_attachment(
+    cid: str, kind: Literal['pdf', 'voice', 'photo'], request: Request,
+    u: m.User = Depends(get_user), db: DBSession = Depends(get_db),
+):
+    chat = member(db, u, cid)
+    if chat.kind == 'project' or chat.owner_id != u.id:
+        raise HTTPException(404, 'Чат не найден')
+    mime = request.headers.get('content-type', '').partition(';')[0].strip().lower()
+    allowed_mimes = {
+        'pdf': {'application/pdf'},
+        'voice': attachments.AUDIO_TYPES,
+        'photo': {'image/jpeg', 'image/png', 'image/webp'},
+    }
+    if mime not in allowed_mimes[kind]:
+        raise HTTPException(415, 'Формат файла не поддерживается.')
+    db.rollback()
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > attachments.LIMITS[kind]:
+            raise HTTPException(413, 'Файл слишком большой.')
+        data.extend(chunk)
+    if not data:
+        raise HTTPException(400, 'Файл пуст.')
+    if kind == 'voice':
+        return await transcribe_voice(db, u, cid, bytes(data), mime)
+    try:
+        if kind == 'pdf':
+            return await run_in_threadpool(attachments.read_pdf, data)
+        if not llm.configured():
+            raise HTTPException(503, 'AI не подключён. Проверьте локальные настройки.')
+        image = await run_in_threadpool(attachments.normalize_photo, data)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    lock_member(db, u, cid)
+    usage = charge_ai_call(db, u, config.POLZA_MODEL)
+    db.commit()
+    try:
+        result = await attachments.recognize_photo(*image)
+    except llm.LLMError as error:
+        usage.status = 'error'
+        db.commit()
+        if isinstance(error, attachments.PhotoUnavailable):
+            return JSONResponse(
+                {'detail': str(error), 'retryable': True, 'retry_after': error.delay},
+                status_code=503,
+            )
+        raise HTTPException(502, str(error)) from error
+    usage.status = 'ok'
+    db.commit()
+    return result
+
+
+def speech_enabled():
+    return llm.configured() and bool(config.POLZA_TTS_MODEL and config.POLZA_TTS_VOICE)
+
+
+def busy_request():
+    return JSONResponse({'detail': 'Запрос уже обрабатывается.', 'retryable': True, 'retry_after': 2},
+                        status_code=425, headers={'Retry-After': '2'})
+
+
+def audio_response(audio, mime, model):
+    return Response(content=audio, media_type=mime, headers={
+        'X-BizIT-Lip-Sync': '1' if model == tts.LIP_SYNC_MODEL else '0',
+    })
+
+
+@app.post('/api/chats/{cid}/messages/{mid}/speech', response_class=Response)
+async def speak_message(cid: str, mid: str, automatic: bool = False,
+                        u: m.User = Depends(get_user), db: DBSession = Depends(get_db)):
+    chat = member(db, u, cid)
+    if chat.kind == 'project':
+        raise HTTPException(404, 'Ответ не найден')
+    lock_member(db, u, cid)
+    message = db.get(m.Message, mid)
+    if not message or message.chat_id != cid or message.role != 'assistant':
+        raise HTTPException(404, 'Ответ не найден')
+    if not speech_enabled():
+        raise HTTPException(503, 'Озвучка недоступна.')
+    model, voice = config.POLZA_TTS_MODEL, config.POLZA_TTS_VOICE
+    text = tts.prepare(message.text, automatic)
+    if not text:
+        raise HTTPException(422, 'В ответе нет текста для озвучки.')
+    variant = digest(json.dumps([model, voice, text], ensure_ascii=False))
+    key = mid, variant
+    cached = db.get(m.MessageSpeech, key)
+    if cached and cached.audio:
+        return audio_response(cached.audio, cached.mime, model)
+    if cached and cached.started_at > m.now() - timedelta(seconds=tts.TIMEOUT + 15):
+        return busy_request()
+    usage = charge_ai_call(db, u, model)
+    attempt = str(uuid4())
+    db.merge(m.MessageSpeech(message_id=mid, variant=variant, attempt_id=attempt, started_at=m.now()))
+    db.commit()
+    try:
+        speech = await tts.synthesize(text, model=model, voice=voice)
+    except tts.SpeechError:
+        usage.status = 'error'
+        # Back off on paid generation failures, including queued double clicks.
+        db.commit()
+        raise HTTPException(502, 'Озвучка временно недоступна.')
+    lock_chat(db, cid)
+    cached = db.get(m.MessageSpeech, key, populate_existing=True)
+    if not cached or cached.attempt_id != attempt:
+        usage.status = 'stale'
+        db.commit()
+        raise HTTPException(404, 'Ответ не найден')
+    cached.audio, cached.mime = speech.audio, speech.mime
+    usage.status = 'ok'
+    db.commit()
+    return audio_response(speech.audio, speech.mime, model)
+
+
 @app.post('/api/chats/{cid}/messages')
 async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
     if not body.text.strip(): raise HTTPException(422,'Пустое сообщение')
-    if c.kind=='project':
-        db.add(m.Message(chat_id=cid,author_id=u.id,role='user',text=body.text)); db.commit(); return {'ok':True}
-    if c.owner_id!=u.id: raise HTTPException(403,'Недоступно')
-    try:
-        llm.require_configuration()
-    except llm.LLMError as error:
-        raise HTTPException(503, str(error)) from error
-    # Serialize reservations for this account, then release the lock before calling Polza.
-    db.execute(update(m.User).where(m.User.id == u.id).values(name=m.User.name))
-    db.refresh(u)
-    db.refresh(c)
-    if c.kind not in visible_chat_kinds(u.role):
-        raise HTTPException(404, 'Чат не найден')
+    key = (cid, str(body.request_id)) if body.request_id else None
+    if key or c.kind != 'project':
+        c = lock_member(db, u, cid)
+    record = db.get(m.ChatSend, key) if key else None
+    fingerprint = digest(body.text)
+    if record:
+        if record.fingerprint != fingerprint:
+            raise HTTPException(409, 'Сообщение изменилось. Отправьте его заново.')
+        if record.user_message_id:
+            identifiers = [record.user_message_id, record.reply_id]
+            return {'ok': True, 'messages': [
+                message_out(db.get(m.Message, mid), u.id) for mid in identifiers if mid
+            ]}
+        if record.attempt_id and record.updated_at > m.now() - timedelta(seconds=llm.TIMEOUT + 15):
+            return busy_request()
+    elif key:
+        record = m.ChatSend(chat_id=cid, request_id=key[1], fingerprint=fingerprint)
+        db.add(record)
+    user_message = m.Message(id=str(uuid4()), chat_id=cid, author_id=u.id, role='user', text=body.text)
+    if c.kind == 'project':
+        if record:
+            record.user_message_id = user_message.id
+        db.add(user_message)
+        db.commit()
+        return {'ok': True, 'messages': [message_out(user_message, u.id)]}
+    usage = charge_ai_call(db, u, config.POLZA_MODEL)
+    attempt = str(uuid4())
+    if record:
+        record.attempt_id = attempt
+        record.updated_at = m.now()
     project = db.scalar(select(m.Project).where(m.Project.chat_id == cid))
-    count = db.scalar(select(func.count()).select_from(m.AIUsage).where(
-        m.AIUsage.user_id == u.id, m.AIUsage.created_at >= m.now() - timedelta(days=1)
-    ))
-    if count >= config.AI_DAILY_CALL_LIMIT:
-        raise HTTPException(429, 'Достигнут лимит AI-запросов за последние 24 часа')
     recent = select(m.Message).where(m.Message.chat_id == cid).order_by(
         m.Message.created_at.desc(), m.Message.id.desc()
     )
     old=db.scalars(recent.limit(8)).all()
     history=[{'role':x.role,'content':x.text} for x in reversed(old)]
-    usage=m.AIUsage(user_id=u.id,model=config.POLZA_MODEL,status='pending'); db.add(usage); db.commit()
     prompt_context = context.build_context(c.kind, c.context, project)
+    memory = c.context.get('conversation', {})
+    model_context = dict(prompt_context)
+    if memory.get('summary'):
+        model_context['conversation_summary'] = memory['summary']
+    pending = []
+    if len(old) == 8:
+        # Only summarize turns that have left the recent window, oldest first.
+        oldest_recent = old[-1]
+        earlier = select(m.Message).where(
+            m.Message.chat_id == cid,
+            or_(m.Message.created_at < oldest_recent.created_at,
+                (m.Message.created_at == oldest_recent.created_at) & (m.Message.id < oldest_recent.id)),
+        ).order_by(m.Message.created_at, m.Message.id)
+        pending = db.scalars(earlier.offset(memory.get('covered', 0)).limit(8)).all()
+        if pending:
+            model_context['messages_to_summarize'] = [
+                {'role': msg.role, 'content': msg.text} for msg in pending
+            ]
     last_message_id = old[0].id if old else None
-    try: answer,stats=await llm.respond(c.kind,prompt_context,history,body.text)
-    except llm.LLMError as e:
-        usage.status='error'; db.commit(); raise HTTPException(503,str(e))
+    db.commit()
+    try: answer,stats=await llm.respond(c.kind,model_context,history,body.text)
+    except llm.LLMError as error:
+        lock_chat(db, cid)
+        if key:
+            record = db.get(m.ChatSend, key, populate_existing=True)
+            if record and record.attempt_id == attempt:
+                record.attempt_id = None
+        usage.status = 'error'
+        db.commit()
+        return JSONResponse({'detail': str(error), 'retryable': error.retryable}, status_code=503)
     usage.status='ok'
-    for key in ('prompt_tokens','completion_tokens'):
-        v=stats.get(key); setattr(usage,key,v if isinstance(v,int) and 0<=v<=2147483647 else None)
+    for metric in ('prompt_tokens', 'completion_tokens'):
+        value = stats.get(metric)
+        setattr(usage, metric, value if isinstance(value, int) and 0 <= value <= 2147483647 else None)
     # Serialize AI commits for this chat and re-read state after the external call.
     lock_chat(db, cid)
-    db.refresh(c)
+    c = db.get(m.Chat, cid, populate_existing=True)
     db.refresh(u)
     project = db.scalar(
         select(m.Project).where(m.Project.chat_id == cid).execution_options(populate_existing=True)
     )
     latest = db.scalar(recent.limit(1))
+    record = db.get(m.ChatSend, key, populate_existing=True) if key else None
     if (
-        c.kind not in visible_chat_kinds(u.role)
+        not c or c.kind not in visible_chat_kinds(u.role)
+        or (key and (not record or record.attempt_id != attempt))
+        or c.context.get('conversation', {}) != memory
         or context.build_context(c.kind, c.context, project) != prompt_context
         or (latest.id if latest else None) != last_message_id
     ):
         usage.status = 'stale'
+        retryable = bool(c and record and record.attempt_id == attempt and c.kind in visible_chat_kinds(u.role))
+        if retryable:
+            record.attempt_id = None
         db.commit()
-        raise HTTPException(409, 'Чат изменился во время ответа AI. Повторите сообщение.')
-    received_at = m.now()
-    db.add_all([
-        m.Message(chat_id=cid,author_id=u.id,role='user',text=body.text,created_at=received_at),
-        m.Message(chat_id=cid,role='assistant',text=answer.reply,created_at=received_at+timedelta(microseconds=1)),
-    ])
+        return JSONResponse({'detail': 'Чат изменился во время ответа AI.', 'retryable': retryable},
+                            status_code=409)
+    if not last_message_id and not project and body.text.strip().casefold() != '/готово':
+        c.title = ' '.join(body.text.split())[:64]
+    user_message.created_at = m.now()
+    reply = m.Message(id=str(uuid4()), chat_id=cid, role='assistant', text=answer.reply,
+                      created_at=user_message.created_at + timedelta(microseconds=1))
+    if record:
+        record.user_message_id, record.reply_id = user_message.id, reply.id
+        record.attempt_id = None
+    db.add_all([user_message, reply])
     if answer.passport is not None and prompt_context['status'] != 'confirmed':
         c.context = context.merge_draft(prompt_context, 'passport', answer.passport)
         passport = c.context['passport']
@@ -258,7 +527,16 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         c.context = {**c.context,'prototype_suggestion':{
             'project_version':prompt_context['version'],'config':answer.prototype_config.model_dump(),
         }}
-    db.commit(); return {'ok':True,'context':c.context}
+    if pending and answer.conversation_summary and answer.conversation_summary.strip():
+        memory = {
+            'summary': answer.conversation_summary.strip(),
+            'covered': memory.get('covered', 0) + len(pending),
+        }
+    if memory:
+        c.context = {**c.context, 'conversation': memory}
+    db.commit()
+    return {'ok': True, 'context': chat_out(c)['context'],
+            'messages': [message_out(user_message, u.id), message_out(reply, u.id)]}
 @app.put('/api/me/provider-profile')
 def provider_profile(body:s.ProviderProfile,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     if u.role!='provider': raise HTTPException(403,'Выберите роль исполнителя')
@@ -269,6 +547,9 @@ def save_manual_passport(cid:str,body:s.Passport,version:int|None=None,u:m.User=
     if u.role!='customer' or c.kind!='diagnostic' or c.owner_id!=u.id:
         raise HTTPException(403,'Недоступно')
     lock_chat(db, cid)
+    c = db.get(m.Chat, cid, populate_existing=True)
+    if not c or c.kind != 'diagnostic':
+        raise HTTPException(404, 'Чат не найден')
     p=db.scalar(select(m.Project).where(m.Project.chat_id==cid))
     if version is not None and version != (p.version if p else 0):
         raise HTTPException(409, 'Версия паспорта изменилась. Обновите чат.')
@@ -278,7 +559,7 @@ def save_manual_passport(cid:str,body:s.Passport,version:int|None=None,u:m.User=
         p.passport=passport; p.version+=1
     else:
         p=m.Project(owner_id=u.id,chat_id=cid,passport=passport); db.add(p)
-    c.context=context.manual_passport(passport)
+    c.context=context.manual_passport(passport, c.context)
     db.commit(); return project_out(p)
 @app.get('/api/projects')
 def projects(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
@@ -295,7 +576,8 @@ def edit_project(pid:str,body:s.Passport,version:int|None=None,u:m.User=Depends(
         raise HTTPException(409, 'Версия паспорта изменилась. Обновите чат.')
     if p.status!='draft': raise HTTPException(409,'Откройте новую редакцию подтверждённой задачи')
     p.passport=body.model_dump(); p.version+=1
-    db.get(m.Chat,p.chat_id).context=context.manual_passport(p.passport)
+    chat = db.get(m.Chat, p.chat_id)
+    chat.context = context.manual_passport(p.passport, chat.context)
     db.commit(); return project_out(p)
 @app.post('/api/projects/{pid}/confirm')
 def confirm(pid:str,version:int|None=None,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, ForeignKeyConstraint, JSON, UniqueConstraint
+from sqlalchemy import String, Text, Integer, DateTime, LargeBinary, ForeignKey, ForeignKeyConstraint, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
@@ -47,6 +47,27 @@ class Message(Base):
     role: Mapped[str]=mapped_column(String(16))
     text: Mapped[str]=mapped_column(Text)
     created_at: Mapped[datetime]=mapped_column(DateTime,default=now)
+class ChatSend(Base):
+    __tablename__ = 'chat_sends'
+    chat_id: Mapped[str] = mapped_column(ForeignKey('chats.id', ondelete='CASCADE'), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    attempt_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    user_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    reply_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class MessageSpeech(Base):
+    __tablename__ = 'message_speech'
+    message_id: Mapped[str] = mapped_column(ForeignKey('messages.id', ondelete='CASCADE'), primary_key=True)
+    variant: Mapped[str] = mapped_column(String(64), primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(36))
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    mime: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    audio: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+
+
 class Project(Base):
     __tablename__='projects'
     id: Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
@@ -215,3 +236,29 @@ class AIUsage(Base):
     completion_tokens: Mapped[int|None]=mapped_column(Integer,nullable=True)
     status: Mapped[str]=mapped_column(String(20),default='pending')
     created_at: Mapped[datetime]=mapped_column(DateTime,default=now)
+
+
+class TelegramLink(Base):
+    __tablename__ = 'telegram_links'
+    __table_args__ = (UniqueConstraint('bot_id', 'user_id'),)
+    bot_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    telegram_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    active_chat_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class TelegramPairing(Base):
+    __tablename__ = 'telegram_pairings'
+    bot_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    telegram_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    ticket_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    code_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), nullable=True)
+    expires: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TelegramCursor(Base):
+    __tablename__ = 'telegram_cursors'
+    bot_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    offset: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
