@@ -64,6 +64,49 @@ function iconButton(name, label, action, cls, withText = false) {
     return button;
 }
 
+function activityGlyph(kind, paths) {
+    const svg = document.createElementNS(svgNS,'svg');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('data-glyph',kind);
+    for (const [name, shape] of paths) {
+        const path = document.createElementNS(svgNS,'path');
+        path.setAttribute('class',name);
+        path.setAttribute('d',shape);
+        svg.append(path);
+    }
+    return svg;
+}
+
+function activityCloud() {
+    const mic = icon('mic');
+    mic.setAttribute('data-glyph','speech');
+    const bulb = activityGlyph('answer',[
+        ['bulb-glass','M8 16c0-2-3-3.1-3-7a7 7 0 1 1 14 0c0 3.9-3 5-3 7l-.5 2h-7z'],
+        ['bulb-filament','M9 10l3 2 3-2m-3 2v5m-2 4h4'],
+    ]);
+    const camera = activityGlyph('photo',[
+        ['camera-body','M3 7.5h4.2l2-3h5.6l2 3H21v12H3z'],
+        ['camera-shutter','M16 13.5a4 4 0 1 1-8 0 4 4 0 0 1 8 0z'],
+        ['camera-flash','M17.5 10h1'],
+    ]);
+    const pdf = activityGlyph('pdf',[
+        ['paper','M5 3.5h8l5 5V21H5z M13 4v5h5'],
+        ['paper-ink','M8 13h7m-7 3.5h5'],
+        ['paper-open','M5 7h3v11l10 3V10'],
+    ]);
+    const sparks = el('span',{class:'activity-sparks'},Array.from({length:6},() => el('i')));
+    return el('span',{class:'activity-cloud',role:'status','aria-hidden':'true'},
+        el('span',{class:'activity-label'}),
+        el('span',{class:'activity-art','aria-hidden':'true'},bulb,mic,camera,pdf,
+            el('span',{class:'activity-wheel'}),sparks));
+}
+
+function reportHeading(kind, title, note, level = 'h2') {
+    return el('header',{class:'report-heading'},
+        el('div',{},el(level,{},title),note ? el('p',{class:'report-meta'},note) : null),
+        el('report-emblem',{kind}));
+}
+
 function themeButton() {
     const control = iconButton('theme', 'Сменить тему', () => {
         const documentRoot = document.documentElement;
@@ -364,17 +407,15 @@ async function render({showProjectNext = false} = {}) {
     }
 
     const mascot = mascotHost && window.BizAI ? new BizAI(mascotHost) : null;
-    const voice = privateChat ? chatVoice(chatId, mascot) : null;
-    const disposeMascot = mascot ? makeMascotInteractive(mascotHost, mascot) : () => {};
+    const mascotMotion = mascot ? makeMascotInteractive(mascotHost, mascot) : null;
+    const voice = privateChat ? chatVoice(chatId, mascot, mascotMotion) : null;
     let disposeInputs = () => {};
-    let clearThinking = () => {};
     let detailsLifetime;
     function dispose() {
-        clearThinking();
         detailsLifetime?.abort();
         disposeInputs();
         voice?.dispose();
-        disposeMascot();
+        mascotMotion?.dispose();
         mascot?.destroy();
         window.removeEventListener('pagehide', dispose);
     }
@@ -408,19 +449,26 @@ async function render({showProjectNext = false} = {}) {
     const seen = new Set();
     let activeFollowUp;
 
-    function bubble(message, fresh) {
-        const item = el('article', {class:'bubble '+(message.mine ? 'mine' : 'other')+(fresh ? ' fresh' : '')},
-            el('small', {class:'message-name'}, message.mine ? 'Вы' : message.role==='assistant' ? 'BizAI' : 'Собеседник'),
+    function bubble(message, fresh, finalReport) {
+        const scoring = data.chat.kind === 'scoring';
+        const item = el('article', {class:'bubble '+(message.mine ? 'mine' : 'other')+
+            (fresh ? ' fresh' : '')+(finalReport ? ' report-card report-message' : '')},
+            finalReport ? reportHeading(scoring ? 'matching' : 'passport',scoring ? 'Черновик профиля' : 'Итог диагностики','BizAI')
+                : el('small', {class:'message-name'}, message.mine ? 'Вы' : message.role==='assistant' ? 'BizAI' : 'Собеседник'),
             el('div', {class:'message-text'}, message.text),
             message.role === 'assistant' && health?.speech_enabled ? voice?.buttons(message.id) : null);
         return item;
     }
     function append(messages, fresh = false) {
         const added = [];
+        let previous;
         for (const message of messages) {
+            const finalReport = message.passport_report || (privateChat && message.role === 'assistant' &&
+                previous?.role === 'user' && previous.text.trim().toLowerCase() === '/готово');
+            previous = message;
             if (seen.has(message.id)) continue;
             seen.add(message.id);
-            const item = bubble(message, fresh);
+            const item = bubble(message, fresh, finalReport);
             if (message.role === 'assistant') {
                 activeFollowUp?.remove();
                 activeFollowUp = null;
@@ -440,39 +488,20 @@ async function render({showProjectNext = false} = {}) {
         main.scrollTo({top:main.scrollHeight, behavior:fresh && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant'});
     }
     let pendingBubble = null;
-    let thinking = null;
-    let thinkingTimer;
-    clearThinking = () => {
-        clearTimeout(thinkingTimer);
-        thinking?.remove();
-        thinking = null;
-    };
     function preview(text) {
-        clearThinking();
         pendingBubble = bubble({text, mine:true}, true);
         list.append(pendingBubble);
-        if (privateChat) {
-            const label = el('span',{},'BizAI готовит ответ');
-            thinking = el('div',{class:'thinking',role:'status'},
-                label,el('span',{class:'thinking-dots','aria-hidden':'true'},'•••'));
-            list.append(thinking);
-            thinkingTimer = setTimeout(() => {
-                if (thinking?.isConnected) label.textContent = 'Ответ ещё готовится';
-            },8000);
-        }
         welcome.hidden = true;
-        (thinking || pendingBubble).scrollIntoView({
+        pendingBubble.scrollIntoView({
             block:'nearest', behavior:matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
         });
     }
     function clearPreview() {
-        clearThinking();
         pendingBubble?.remove();
         pendingBubble = null;
         welcome.hidden = !!list.childElementCount;
     }
     async function sent(result) {
-        clearThinking();
         const userMessage = result.messages.find(message => message.mine);
         if (pendingBubble && userMessage && !seen.has(userMessage.id)) {
             seen.add(userMessage.id);
@@ -513,7 +542,8 @@ async function render({showProjectNext = false} = {}) {
         if (existing) details.append(projectCard(existing, context, editor, detailsLifetime.signal));
         else if (editor) details.append(panel('Задача', editor));
         if (chat.kind === 'scoring' && context.provider) {
-            details.append(panel('Черновик профиля', readable(context.provider, PROVIDER_FIELDS),
+            details.append(el('section',{class:'report-card'},
+                reportHeading('matching','Черновик профиля'), readable(context.provider, PROVIDER_FIELDS),
                 draftSources(context, PROVIDER_FIELDS), completenessCard(chat.profile_completeness),
                 btn('Сохранить профиль', wrap(async () => {
                     me = await api('/me/provider-profile', 'PUT', context.provider);
@@ -535,7 +565,8 @@ async function render({showProjectNext = false} = {}) {
     const compose = el('div', {class:'dock-inner'}, voice?.status, inputs.status, inputs.retry, inputs.review,
         el('div', {class:'composer'}, inputs.textarea, el('div', {class:'composer-actions'}, inputs.tools, inputs.send)),
         el('small', {class:'keyboard-hint'}, el('kbd', {}, 'Shift'), ' + ', el('kbd', {}, 'Enter'), ' — новая строка'));
-    workArea.append(el('div', {class:'composer-dock'}, el('div', {class:'dock-layout'}, mascotHost, compose)));
+    const mascotDock = mascotHost ? el('div', {class:'mascot-anchor'}, mascotHost, voice?.cloud) : null;
+    workArea.append(el('div', {class:'composer-dock'}, el('div', {class:'dock-layout'}, mascotDock, compose)));
     if (data.chat.kind === 'project') {
         const terms = termsPanel(chatId), pilot = pilotPanel(chatId);
         const brief = projectBrief(chatId);
@@ -696,12 +727,16 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
     const send = iconButton('send', 'Отправить', async () => {
         const text = textarea.value;
         if (sendPending || processing || recording || !text.trim()) return;
+        if (chat.kind !== 'project' && ['/готово','/ready'].includes(text.trim().toLowerCase())) {
+            setStatus('Черновик обновляется в обычном диалоге. Напишите о задаче или дополните паспорт в форме.');
+            return;
+        }
         const saved = chatDrafts.get(chat.id);
         const draft = {text, request_id:saved?.text === text && saved.request_id || crypto.randomUUID(),
             automatic_speech:voice?.unlockIfAutomatic() ?? false};
         chatDrafts.set(chat.id, draft);
         sendPending = true;
-        setStatus(chat.kind === 'project' ? 'Отправляем…' : 'Готовим ответ…');
+        setStatus(chat.kind === 'project' ? 'Отправляем…' : '');
         voice?.setWork('message', true);
         preview(text);
         updateControls();
@@ -775,13 +810,13 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
     async function processFile(kind, file, mime) {
         failedVoice = null;
         processing = true;
-        voice?.setWork('attachment', true);
+        voice?.setWork(kind, true);
         updateControls();
-        const labels = {pdf:'Извлекаем текст…', photo:'Распознаём фото…', voice:'Расшифровываем запись…'};
-        setStatus(labels[kind]);
+        setStatus(kind === 'voice' ? 'Расшифровываем запись…' : '');
         try {
             const result = await extractText(chat.id, kind, file, mime, lifetime.signal);
             if (lifetime.signal.aborted) return;
+            if (kind === 'photo' || kind === 'pdf') voice?.celebrate(kind);
             if (insertText(result.text)) {
                 setStatus(['Проверьте текст перед отправкой.', result.note].filter(Boolean).join(' '));
             } else {
@@ -798,7 +833,7 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
         } finally {
             processing = false;
             if (!lifetime.signal.aborted) {
-                voice?.setWork('attachment', false);
+                voice?.setWork(kind, false);
                 updateControls();
             }
         }
@@ -831,13 +866,24 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
 
     function release(session) {
         clearTimeout(session.timer);
+        session.stopAnalysis?.();
+        session.stopAnalysis = null;
+        if (session.monitor && session.monitor.state !== 'closed') {
+            session.monitor.close().catch(() => {});
+        }
         session.stream?.getTracks().forEach(track => track.stop());
+    }
+
+    function finishRecording(session) {
+        if (recording !== session || session.recorder?.state !== 'recording') return;
+        session.recorder.stop();
+        release(session);
+        updateControls();
     }
 
     const mic = iconButton('mic', 'Голос', async () => {
         if (recording?.recorder?.state === 'recording') {
-            recording.recorder.stop();
-            updateControls();
+            finishRecording(recording);
             return;
         }
         if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
@@ -845,22 +891,27 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
             return;
         }
         if (!confirmMedia()) return;
-        const session = {chunks:[]};
+        const session = {chunks:[], monitor:openVoiceMonitor()};
         failedVoice = null;
         recording = session;
         updateControls();
         setStatus('Разрешите доступ к микрофону.');
         try {
-            session.stream = await navigator.mediaDevices.getUserMedia({audio:true});
+            session.stream = await navigator.mediaDevices.getUserMedia({
+                audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true}
+            });
             if (recording !== session) {
                 release(session);
                 return;
             }
-            const formats = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
+            const formats = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/webm'];
             const mimeType = formats.find(type => MediaRecorder.isTypeSupported(type));
-            const recorder = new MediaRecorder(session.stream, mimeType ? {mimeType} : {});
+            const options = {audioBitsPerSecond:64000, ...(mimeType ? {mimeType} : {})};
+            const recorder = new MediaRecorder(session.stream, options);
             session.recorder = recorder;
-            recorder.addEventListener('dataavailable', event => session.chunks.push(event.data));
+            recorder.addEventListener('dataavailable', event => {
+                if (event.data.size) session.chunks.push(event.data);
+            });
             recorder.addEventListener('error', () => {
                 if (recording === session) cancelRecording('Не удалось записать звук.');
             });
@@ -868,21 +919,22 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
                 release(session);
                 if (recording !== session) return;
                 recording = null;
-                const audio = new Blob(session.chunks, {type:session.chunks.find(part => part.type)?.type || recorder.mimeType});
-                if (session.limitReached) {
-                    session.audio = audio;
-                    recording = session;
-                    setStatus('Достигнут лимит в одну минуту. Расшифруйте или отмените запись.');
+                if (session.emptySilence) {
+                    setStatus('Речь не обнаружена. Нажмите «Голос», чтобы начать заново.');
                     updateControls();
                     return;
                 }
+                const audio = new Blob(session.chunks, {type:session.chunks[0]?.type || recorder.mimeType});
                 processAudio(audio);
             });
             recorder.start();
-            session.timer = setTimeout(() => {
-                session.limitReached = true;
-                if (recorder.state === 'recording') recorder.stop();
-            }, 60000);
+            session.timer = setTimeout(() => finishRecording(session), VOICE_RECORDING_LIMIT_MS);
+            if (session.monitor) {
+                session.stopAnalysis = watchMicrophone(session.monitor, session.stream, spoke => {
+                    session.emptySilence = !spoke;
+                    finishRecording(session);
+                });
+            }
             setStatus('Идёт запись.');
             updateControls();
         } catch {
@@ -910,7 +962,6 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
     }
 
     const cancelVoice = btn('Отменить запись', () => cancelRecording('Запись отменена.'));
-    const transcribe = btn('Расшифровать', () => processAudio(recording.audio));
     const [file, fileInput] = fileButton('PDF / аудио', 'file', '.pdf,.webm,.mp4,.m4a,.ogg,.wav,.mp3,.flac');
     const [photo, photoInput] = fileButton('Фото', 'photo', '.jpg,.jpeg,.png,.webp');
     function updateControls() {
@@ -927,9 +978,7 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
         mic.title = micLabel;
         mic.querySelector('span').textContent = micLabel;
         voice?.setMic(!!recording, !!isRecording);
-        mic.hidden = !!recording?.audio;
         cancelVoice.hidden = !recording;
-        transcribe.hidden = !recording?.audio;
     }
     function dispose() {
         lifetime.abort();
@@ -938,7 +987,7 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
     updateControls();
 
     const tools = chat.kind === 'project' ? null : el('div', {class:'attachment-tools'},
-        file, fileInput, mic, cancelVoice, transcribe, photo, photoInput);
+        file, fileInput, mic, cancelVoice, photo, photoInput);
     return {textarea, send, tools, status, retry, review:reviewPanel, dispose, addAnswer(text) {
         if (sendPending || processing || recording || textarea.readOnly) return false;
         const draft = [textarea.value.trim(),text].filter(Boolean).join('\n\n');
@@ -1066,9 +1115,10 @@ function pilotPanel(chatId) {
         const current = pilot.submissions[0];
         const working = pilot.status === 'in_progress';
         const reviewing = pilot.status === 'review';
-        node.replaceChildren(el('b',{},pilot.talent ? 'Пилот · Talent Track' : 'Пилот'),
-            txt(statuses[pilot.status]+' · условия версии '+pilot.terms_version),
-            txt('Срок сдачи: '+new Date(pilot.due_at).toLocaleString('ru-RU')));
+        node.replaceChildren(el('header',{class:'pilot-panel-heading'},
+            el('h2',{},pilot.talent ? 'Пилот · Talent Track' : 'Пилот'),
+            el('p',{class:'report-meta'},statuses[pilot.status]+' · условия версии '+pilot.terms_version),
+            el('p',{},'Срок сдачи: '+new Date(pilot.due_at).toLocaleString('ru-RU'))));
         if (working && pilot.overdue) node.append(txt('Срок сдачи истёк.'));
         if (current) node.append(pilotSubmissionCard(current,pilot.terms.metrics));
         if (working && !pilot.overdue && !customer) node.append(pilotSubmissionEditor(pilot,post));
@@ -1153,15 +1203,26 @@ function attachPilotSubmit(form,label,save) {
 
 function pilotSubmissionCard(submission,metrics) {
     const review = submission.review;
-    return panel('Сдача '+submission.revision,txt(submission.summary),
-        ...submission.results.map(result => {
+    const decisions = {accept:'Принято',changes:'На доработку',reject:'Отклонено'};
+    const comparisons = {gte:'≥',lte:'≤',eq:'='};
+    return el('article',{class:'report-card pilot-report'},
+        reportHeading('pilot','Результаты пилота','Сдача '+submission.revision,'h3'),
+        el('p',{class:'report-lead'},submission.summary),
+        el('div',{class:'pilot-results'},...submission.results.map(result => {
             const metric = metrics[result.metric_index];
             const attachment = submission.attachments?.find(file => file.metric_index === result.metric_index);
-            return panel(metric.name,txt(result.measured_value+' '+metric.unit+' · '+labels[result.basis]),
-                txt('Сравнение с целью: '+(result.passed ? 'условие выполнено' : 'условие не выполнено')),
-                txt(result.evidence),attachment ? el('a',{href:attachment.url},'Скачать доказательство: '+attachment.name) : null);
-        }),
-        review ? txt(({accept:'Принято',changes:'На доработку',reject:'Отклонено'})[review.decision]+': '+review.comment) : null);
+            return el('section',{class:'pilot-metric'},
+                el('h4',{},metric.name),
+                el('dl',{class:'pilot-values'},
+                    el('div',{},el('dt',{},'Результат'),el('dd',{},result.measured_value+' '+metric.unit)),
+                    el('div',{},el('dt',{},'Цель'),el('dd',{},comparisons[metric.operator]+' '+metric.target+' '+metric.unit))),
+                el('p',{class:'report-meta'},labels[result.basis]),
+                el('strong',{class:'pilot-comparison'},result.passed ? 'Условие выполнено' : 'Условие не выполнено'),
+                el('p',{class:'pilot-evidence'},result.evidence),
+                attachment ? el('a',{href:attachment.url},'Скачать доказательство: '+attachment.name) : null);
+        })),
+        review ? el('div',{class:'pilot-decision'},
+            el('strong',{},decisions[review.decision]), review.comment ? txt(review.comment) : null) : null);
 }
 
 function xpPanel(history) {
@@ -1179,7 +1240,7 @@ function xpPanel(history) {
 
 function projectBrief(chatId) {
     const endpoint = '/chats/'+chatId+'/brief';
-    const node = el('section',{class:'panel project-brief'});
+    const node = el('section',{class:'report-card project-brief'});
     let previous;
     async function refresh() {
         const brief = await api(endpoint);
@@ -1208,7 +1269,7 @@ function projectBrief(chatId) {
             await api('/sandboxes/'+grant.id+'/grants','POST',{provider_id:grant.provider_id,hours:24});
             await refresh();
         })) : null;
-        node.replaceChildren(el('b',{},'Материалы проекта'),passport,
+        node.replaceChildren(reportHeading('passport','Материалы проекта'),passport,
             diagnostic || share || txt('Диагностика пока недоступна.'),el('div',{class:'row'},demo,giveAccess));
     }
     return {node,refresh};
@@ -1219,8 +1280,12 @@ const diagnosticConsent = 'Поделиться с этим исполнител
 function projectCard(project, context, editor, signal) {
     const endpoint = '/projects/'+project.id;
     const draft = project.status === 'draft';
-    const details = el('details', {}, el('summary', {}, 'Паспорт задачи'),
+    const details = el('details', {}, el('summary', {}, 'Все поля паспорта'),
         readable(project.passport, PASSPORT_FIELDS), draftSources(context, PASSPORT_FIELDS));
+    const highlights = [['pain','Проблема'], ['goal','Цель']]
+        .filter(([key]) => project.passport?.[key]);
+    const lead = highlights.length ? el('dl',{class:'passport-highlights'},...highlights.map(([key,label]) =>
+        el('div',{},el('dt',{},label),el('dd',{},project.passport[key])))) : null;
     const historyList = el('div', {class:'row'});
     const history = btn('История версий', wrap(async () => {
         const versions = await api(endpoint+'/versions');
@@ -1232,9 +1297,10 @@ function projectCard(project, context, editor, signal) {
     confirmationError.hidden = true;
     const gaps = project.confirmation_gaps || [];
     const conflict = Object.keys(context.conflicts || {}).length > 0;
-    const guidance = draft && (gaps.length || conflict) ? el('div',{},
-        gaps.length ? txt('Для подтверждения заполните: '+gaps.join(', ')+'.') : null,
-        conflict ? txt('Уточните противоречия и сохраните паспорт вручную.') : null) : null;
+    const guidance = draft && (gaps.length || conflict) ? el('div',{class:'passport-guidance'},
+        gaps.length ? txt('Для подтверждения осталось заполнить '+gaps.join(', ')+'.') : null,
+        gaps.includes('компетенции') ? txt('Укажите, что исполнитель должен уметь. Например, работать с 1С или настраивать рекламу.') : null,
+        conflict ? txt('Уточните расхождения и сохраните паспорт вручную.') : null) : null;
     const confirm = btn('Подтвердить задачу', async () => {
         confirm.disabled = true;
         confirmationError.hidden = true;
@@ -1248,6 +1314,7 @@ function projectCard(project, context, editor, signal) {
             confirm.disabled = false;
         }
     }, 'primary');
+    confirm.disabled = Boolean(gaps.length || conflict);
     const revise = btn('Начать новую редакцию', wrap(async () => {
         if (!window.confirm('Открыть черновик? Подбор снова станет доступен после подтверждения.')) return;
         await api(endpoint+'/revise', 'POST', {version:project.version});
@@ -1288,7 +1355,7 @@ function projectCard(project, context, editor, signal) {
                 cards.forEach((card,index) => card.setDeal(byProvider.get(result.top[index].id)));
             };
             updateCards(entries);
-            const view = el('section',{class:'match-results'},el('h2',{},'Подходящие исполнители'),
+            const view = el('section',{class:'report-card match-results'},reportHeading('matching','Подходящие исполнители','', 'h3'),
                 cards.length ? el('div',{class:'match-grid'},...cards.map(card=>card.node)) :
                     txt('Нет исполнителей, прошедших обязательные условия.'),
                 result.needs_clarification.length ? el('details',{},el('summary',{},'Нужно уточнить'),
@@ -1305,8 +1372,10 @@ function projectCard(project, context, editor, signal) {
         }
     }), 'primary');
     match.setAttribute('data-project-next','');
-    return panel('Задача', txt('Версия '+project.version+' · '+(draft ? 'Черновик' : 'Подтверждена')),
-        details, guidance, editor, confirmationError, el('div', {class:'row'}, draft ? confirm : [priority, match, revise], history), historyList,
+    return el('section',{class:'report-card passport-report'},
+        reportHeading('passport','Паспорт задачи',(draft ? 'Черновик' : 'Подтверждён')+' · версия '+project.version),
+        lead, details, guidance, editor, confirmationError,
+        el('div', {class:'row'}, draft ? confirm : [priority, match, revise], history), historyList,
         matchResults,
         draft ? null : publicationControls(project), draft ? null : invoicePilotControls(project,context));
 }
@@ -1785,6 +1854,62 @@ function expertReviewPanel() {
     return panel('Экспертная проверка',btn('Показать материалы на проверке',wrap(() => load())),content);
 }
 
+function profilePhoto(heading) {
+    const preview = el('div',{class:'profile-avatar-preview'});
+    const status = el('p',{class:'profile-avatar-status',role:'status'});
+    const input = el('input',{type:'file',accept:'image/jpeg,image/png,image/webp',hidden:''});
+    const choose = btn('Сменить фото',() => input.click(),'avatar-action');
+    const remove = btn('Убрать фото',() => save(),'avatar-remove');
+    const owner = me.id;
+
+    function display() {
+        const avatar = initialsAvatar(heading);
+        if (me.avatar_url) {
+            const img = el('img',{src:me.avatar_url,alt:'',width:'96',height:'96'});
+            img.addEventListener('error',() => img.remove(),{once:true});
+            avatar.append(img);
+        }
+        preview.replaceChildren(avatar);
+        choose.textContent = me.avatar_url ? 'Сменить фото' : 'Добавить фото';
+        remove.hidden = !me.avatar_url;
+    }
+
+    async function save(file) {
+        if (choose.disabled) return;
+        if (file && (!file.size || file.size > 5 * 1024 ** 2)) {
+            status.textContent = 'Выберите фото размером до 5 МБ.';
+            return;
+        }
+        choose.disabled = remove.disabled = true;
+        status.textContent = file ? 'Сохраняем фото…' : 'Удаляем фото…';
+        try {
+            const response = await fetch('/api/me/avatar',{
+                method:file ? 'PUT' : 'DELETE',
+                headers:{'X-BizIT-Request':'1',...(file ? {'Content-Type':file.type} : {})},body:file,
+            });
+            const result = await response.json();
+            if (!response.ok) throw Error(result.detail || 'Не удалось сохранить фото.');
+            if (me?.id !== owner) return;
+            me = result;
+            display();
+            status.textContent = file ? 'Фото обновлено.' : 'Фото удалено.';
+        } catch (error) {
+            status.textContent = error instanceof TypeError ? 'Связь прервалась. Попробуйте ещё раз.' : error.message;
+        } finally {
+            choose.disabled = remove.disabled = false;
+        }
+    }
+
+    input.addEventListener('change',() => {
+        const file = input.files[0];
+        input.value = '';
+        if (file) save(file);
+    });
+    display();
+    return {preview, settings:el('div',{class:'profile-photo-settings'},
+        el('div',{class:'row'},choose,remove,input),status)};
+}
+
 const BUSINESS_FIELDS = [['company','Организация',160], ['industry','Отрасль',120]];
 async function profile(inner) {
     const customer = me.role === 'customer';
@@ -1815,12 +1940,14 @@ async function profile(inner) {
     const kind = {company:'Компания',individual:'Специалист',talent:'Talent'};
     const skills = customer ? [] : [...new Set([...(me.profile.skills || []),
         ...(me.profile.competencies || []).filter(item=>item.level !== 0).map(item=>item.name)])];
+    const photo = profilePhoto(heading);
     const identity = el('section',{class:'profile-identity'},
-        el('div',{class:'profile-identity-main'},initialsAvatar(heading),
+        el('div',{class:'profile-identity-main'},photo.preview,
             el('div',{class:'profile-identity-text'},
                 el('span',{class:'profile-role'},customer ? 'Заказчик' : kind[me.profile.kind] || 'Исполнитель'),
                 el('h1',{},heading),txt(me.email)),
             el('div',{class:'profile-identity-art','aria-hidden':'true'})),
+        photo.settings,
         el('div',{class:'profile-identity-footer'},
             skills.length ? el('ul',{class:'profile-chips','aria-label':'Компетенции'},
                 ...skills.slice(0,5).map(skill=>el('li',{},skill))) : null,

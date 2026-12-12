@@ -124,8 +124,10 @@ async def transcribe(data, mime, *, model=None):
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
         logging.getLogger('uvicorn.error').warning('voice_upstream_status=%s', status)
-        if status in {401, 402, 403, 404}:
+        if status in {401, 402}:
             raise VoiceError('Расшифровка недоступна. Проверьте настройки доступа и баланс.', 503, allow_fallback=False) from None
+        if status in {403, 404}:
+            raise VoiceError('Сервис распознавания временно недоступен.', 503, True) from None
         if status in RETRY_STATUSES:
             raise VoiceError('Сервис расшифровки временно недоступен.', 503, True) from None
         if status in {413, 415, 422}:

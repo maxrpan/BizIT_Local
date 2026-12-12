@@ -21,6 +21,7 @@ POLZA_TTS_VOICE = os.getenv('POLZA_TTS_VOICE', 's3TPKV1kjDlVtZbl4Ksh').strip()
 
 POLZA_STT_MODEL = os.getenv('POLZA_STT_MODEL', 'openai/whisper-1').strip()
 POLZA_STT_FALLBACK_MODEL = os.getenv('POLZA_STT_FALLBACK_MODEL', 'openai/whisper-large-v3-turbo').strip()
+POLZA_STT_SECOND_FALLBACK_MODEL = os.getenv('POLZA_STT_SECOND_FALLBACK_MODEL', 'mistralai/voxtral-mini-transcribe').strip()
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_RUN_LOCAL = os.getenv('BIZIT_TELEGRAM_RUN_LOCAL', '').lower() == 'true'

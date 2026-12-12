@@ -28,7 +28,7 @@ function unlockSpeech() {
     if (audioContext.state !== 'running') audioContext.resume().catch(() => {});
 }
 
-function chatVoice(chatId, mascot) {
+function chatVoice(chatId, mascot, mascotMotion) {
     const lifetime = new AbortController();
     const cache = new Map(), pending = new Map(), controls = new Map();
     const work = new Set();
@@ -36,8 +36,11 @@ function chatVoice(chatId, mascot) {
     let automatic = preference(preferenceKey) === 'on';
     let selected = null, lastReply = null, currentUrl = null;
     let micActive = false, recording = false, frame = 0, speechPhase = '';
+    let celebration = '', celebrationTimer;
     const status = el('div', {class:'voice-status', role:'status'});
     status.hidden = true;
+    const cloud = activityCloud();
+    const cloudLabel = cloud.querySelector('.activity-label');
 
     function announce(text = '') {
         status.textContent = text;
@@ -48,14 +51,20 @@ function chatVoice(chatId, mascot) {
         if (!mascot) return;
         const state = recording ? 'listening'
             : speechPhase === 'speaking' ? 'speaking'
+            : celebration ? 'done'
             : speechPhase === 'loading' || work.size ? 'thinking' : 'idle';
+        if (state === mascot.state) return;
         if (state === 'idle' && keepDone && mascot.state === 'done') return;
         mascot.setState(state);
     }
 
     function setWork(name, running) {
-        if (running) work.add(name);
+        if (running) {
+            endCelebration(true);
+            work.add(name);
+        }
         else work.delete(name);
+        showActivity();
         pose(!running);
     }
 
@@ -65,8 +74,49 @@ function chatVoice(chatId, mascot) {
         mascot?.setMouthLevel(0);
     }
 
+    const activeLabels = {
+        answer:'Ассистент готовит ответ.', speech:'Готовится голосовой ответ.',
+        photo:'Распознаём фото…', pdf:'Извлекаем текст из PDF…',
+    };
+    const successLabels = {answer:'Ответ готов.',photo:'Фото обработано.',pdf:'Текст PDF извлечён.'};
+
+    function showActivity() {
+        const kind = celebration || (speechPhase === 'loading' ? 'speech' :
+            work.has('message') ? 'answer' : work.has('photo') ? 'photo' : work.has('pdf') ? 'pdf' : '');
+        const stage = celebration ? 'success' : kind ? 'active' : 'closing';
+        if (cloud.dataset.stage === stage && (!kind || cloud.dataset.kind === kind)) return;
+        if (kind) {
+            cloud.dataset.kind = kind;
+            cloud.toggleAttribute('data-completed', stage === 'success');
+        }
+        cloud.dataset.stage = stage;
+        cloud.setAttribute('aria-hidden', String(!kind));
+        cloudLabel.textContent = celebration ? successLabels[celebration] : activeLabels[kind] || '';
+    }
+
+    function endCelebration(interrupted = false) {
+        if (!celebration) return;
+        clearTimeout(celebrationTimer);
+        celebration = '';
+        if (interrupted) mascotMotion?.cancelCelebration();
+        showActivity();
+        pose();
+    }
+
+    function celebrate(kind) {
+        if (recording || speechPhase === 'speaking') return;
+        clearTimeout(celebrationTimer);
+        celebration = kind;
+        mascot?.setState('done');
+        mascotMotion?.celebrate();
+        showActivity();
+        celebrationTimer = setTimeout(endCelebration, 1360);
+    }
+
     function setPhase(phase) {
         speechPhase = phase;
+        if (phase === 'speaking') endCelebration(true);
+        showActivity();
         pose();
     }
 
@@ -97,7 +147,7 @@ function chatVoice(chatId, mascot) {
             voicePlayer.paused || voicePlayer.ended || voicePlayer.muted || !voicePlayer.volume) return;
         quiet();
         setPhase('speaking');
-        if (!analyser) return;
+        if (!analyser) return true;
         const tick = () => {
             analyser.getFloatTimeDomainData(audioSamples);
             let sum = 0;
@@ -107,6 +157,7 @@ function chatVoice(chatId, mascot) {
             frame = requestAnimationFrame(tick);
         };
         tick();
+        return true;
     }
 
     function track(id, brief) {
@@ -143,7 +194,6 @@ function chatVoice(chatId, mascot) {
         const playback = {id, lipSync:false};
         selected = playback;
         setPhase('loading');
-        announce('Готовим озвучку…');
         updateControls();
         try {
             const audio = await track(id, brief);
@@ -169,9 +219,8 @@ function chatVoice(chatId, mascot) {
     const ownsTrack = () => selected && currentUrl && voicePlayer.currentSrc === currentUrl;
     on('playing', () => {
         if (!ownsTrack() || voicePlayer.paused) return;
-        setPhase('');
         announce();
-        listenForAudio();
+        if (!listenForAudio()) setPhase('');
     });
     on('waiting', () => {
         if (ownsTrack()) { quiet(); setPhase('loading'); }
@@ -198,7 +247,10 @@ function chatVoice(chatId, mascot) {
         automatic = !automatic;
         preference(preferenceKey, automatic ? 'on' : 'off');
         auto.setAttribute('aria-pressed', String(automatic));
-        if (!automatic) stop();
+        if (!automatic) {
+            endCelebration(true);
+            stop();
+        }
         else {
             unlockSpeech();
             if (lastReply) play(lastReply, true);
@@ -207,11 +259,14 @@ function chatVoice(chatId, mascot) {
     auto.setAttribute('aria-pressed', String(automatic));
 
     return {
-        auto, status,
-        setWork,
+        auto, status, cloud,
+        setWork, celebrate,
         setMic(active, capturing = false) {
             if (micActive === active && recording === capturing) return;
-            if (active && !micActive) stop();
+            if (active && !micActive) {
+                endCelebration(true);
+                stop();
+            }
             micActive = active;
             recording = capturing;
             updateControls();
@@ -225,12 +280,12 @@ function chatVoice(chatId, mascot) {
         remember(id) { lastReply = id; },
         reply(id) {
             lastReply = id;
+            celebrate('answer');
             if (automatic && health?.speech_enabled) play(id, true);
-            else if (!selected && !micActive) mascot?.setState('done');
         },
         buttons(id) {
-            const playButton = iconButton('play', 'Прослушать', () => play(id), 'speech-button', true);
-            const stopButton = iconButton('stop', 'Стоп', () => stop(), 'speech-button', true);
+            const playButton = iconButton('play', 'Прослушать', () => { endCelebration(true); play(id); }, 'speech-button', true);
+            const stopButton = iconButton('stop', 'Стоп', () => { endCelebration(true); stop(); }, 'speech-button', true);
             stopButton.hidden = true;
             controls.set(id, {play:playButton, stop:stopButton});
             updateControls();
@@ -238,6 +293,7 @@ function chatVoice(chatId, mascot) {
         },
         dispose() {
             lifetime.abort();
+            endCelebration(true);
             stop();
             controls.clear();
             cache.clear();

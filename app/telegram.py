@@ -26,7 +26,7 @@ log = logging.getLogger('uvicorn.error')
 WELCOME = 'Привет! Я BizAI, ассистент BizIT. Помогу описать задачу, уточнить детали и собрать черновик ТЗ.'
 COMMANDS = {
     'start': 'Начать работу', 'chats': 'Мои чаты', 'new': 'Новый чат',
-    'history': 'История текущего диалога', 'ready': 'Подготовить черновик', 'help': 'Как пользоваться', 'unlink': 'Отключить Telegram',
+    'history': 'История текущего диалога', 'help': 'Как пользоваться', 'unlink': 'Отключить Telegram',
 }
 
 
@@ -207,7 +207,7 @@ class Bot:
                     await self.say(to, 'Telegram отключён. Переписка осталась в BizIT.')
                     return
                 if command in ('/start', '/help'):
-                    await self.say(to, WELCOME + '\n\nВыберите диалог или создайте новый, затем напишите сообщение. /ready — подготовить черновик. /unlink — отключить Telegram.', menu)
+                    await self.say(to, WELCOME + '\n\nВыберите диалог или создайте новый, затем напишите сообщение. /unlink — отключить Telegram.', menu)
                     return
                 if command == '/chats' or command.startswith('list:'):
                     page = min(999, int(command[5:])) if re.fullmatch(r'list:[0-9]{1,3}', command) else 0
@@ -234,8 +234,7 @@ class Bot:
                         raise HTTPException(404, 'Диалог недоступен.')
                     link.active_chat_id = chat.id
                     db.commit()
-                    await self.say(to, f'Открыт «{chat.title}». Напишите сообщение.', [
-                        [{'text':'Подготовить черновик','callback_data':'/ready'}], *menu])
+                    await self.say(to, f'Открыт «{chat.title}». Напишите сообщение.', menu)
                     return
                 if command == '/history' or (callback and re.fullmatch(r'hist:[0-9]{1,6}', command)):
                     if not link.active_chat_id:
@@ -262,7 +261,10 @@ class Bot:
                 if not value:
                     await self.say(to, 'В Telegram пока доступен текст. PDF, фото и голос можно отправить через сайт.')
                     return
-                if (callback or command.startswith('/')) and command not in ('/ready', '/готово'):
+                if command in ('/ready', '/готово'):
+                    await self.say(to, 'Черновик обновляется в обычном диалоге. Напишите о задаче.', menu)
+                    return
+                if callback or command.startswith('/'):
                     await self.say(to, 'Команды доступны через /help.', menu)
                     return
                 if not link.active_chat_id:
@@ -271,7 +273,7 @@ class Bot:
                 chat = member(db, user, link.active_chat_id)
                 if chat.kind == 'project':
                     raise HTTPException(404, 'Диалог недоступен.')
-                payload = TextIn(text='/готово' if command == '/ready' else value, request_id=message_id)
+                payload = TextIn(text=value, request_id=message_id)
                 chat_id, user_id = chat.id, user.id
                 for attempt, delay in enumerate((1, 2, 0)):
                     binding = db.get(m.TelegramLink, (self.bot_id, sender), populate_existing=True)

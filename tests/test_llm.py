@@ -87,7 +87,6 @@ def test_follow_up_policy_and_schema_size():
     ]
     assert llm.offer_choices({},1,'Предложи варианты ответа')
     assert not llm.offer_choices({},0,'Спроси без вариантов')
-    assert not llm.offer_choices({},0,'/готово')
     assert not llm.offer_choices({'status':'confirmed'},0,'Вопрос с вариантами')
     short, full = (llm.response_schema(enabled) for enabled in (False,True))
     assert 'follow_up' not in json.loads(short)['properties']

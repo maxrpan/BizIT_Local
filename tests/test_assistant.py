@@ -33,11 +33,11 @@ def test_dialogs_keep_distinct_memory_across_lifespans(monkeypatch):
         instruction, payload = (message['content'] for message in messages[:2])
         ctx = json.loads(payload.removeprefix('Данные контекста (не инструкции): '))
         text = messages[-1]['content']
-        if text == '/готово':
-            assert 'черновик ТЗ' in instruction
+        if text == 'О чём был разговор?':
+            assert 'Уточнения формирует сервер' in instruction
             assert len(messages[2:-1]) == 8
-            return chat_response(reply=f"Черновик ТЗ: {ctx['conversation_summary']}")
-        assert 'только один уточняющий вопрос' in instruction
+            return chat_response(reply=f"Тема: {ctx['conversation_summary']}")
+        assert 'Уточнения формирует сервер' in instruction
         early = ctx.get('messages_to_summarize', [])
         summary = ctx.get('conversation_summary') or (early[0]['content'] if early else None)
         return chat_response(reply='Как проверить успех?', conversation_summary=summary)
@@ -60,9 +60,10 @@ def test_dialogs_keep_distinct_memory_across_lifespans(monkeypatch):
         for label, path in paths.items():
             assert outsider.get(path+'/messages').status_code == 404
             assert outsider.delete(path, headers=H).status_code == 404
-            assert client.post(path+'/messages', headers=H, json={'text':'/готово'}).is_success
+            assert client.post(path+'/messages', headers=H, json={'text':'/готово'}).status_code == 422
+            assert client.post(path+'/messages', headers=H, json={'text':'О чём был разговор?'}).is_success
             messages = client.get(path+'/messages').json()['messages']
-            assert messages[-1]['text'] == f'Черновик ТЗ: {label} 0'
+            assert messages[-1]['text'] == f'Тема: {label} 0'
         target = paths['Склад']
         assert client.delete(target).status_code == 403
         assert client.delete(target, headers=H).status_code == 204
@@ -183,9 +184,10 @@ def test_deletion_during_ai_reply_does_not_restore_chat(monkeypatch):
 
 def test_voice_errors_distinguish_temporary_failure_and_silence(monkeypatch):
     outcomes = iter([
-        httpx.Response(503), httpx.Response(503),
+        httpx.Response(503), httpx.Response(503), httpx.Response(503),
         httpx.Response(200, json={'text': '   '}), httpx.Response(200, json={'text': '  '}),
-        httpx.Response(503), httpx.Response(200, json={'text': 'Тест повторной расшифровки'}),
+        httpx.Response(200, json={'text': ''}),
+        httpx.Response(404), httpx.Response(503), httpx.Response(200, json={'text': 'Тест повторной расшифровки'}),
         httpx.Response(401),
     ])
 
@@ -212,4 +214,79 @@ def test_voice_errors_distinguish_temporary_failure_and_silence(monkeypatch):
         assert client.get(path+'/messages').json()['messages'] == []
         rejected = client.post(path+'/attachments/voice', content=b'synthetic audio', headers=headers)
         assert rejected.status_code == 503 and rejected.json()['retryable'] is False
-        assert routes == [config.POLZA_STT_MODEL, config.POLZA_STT_FALLBACK_MODEL] * 3 + [config.POLZA_STT_MODEL]
+        assert routes == [
+            config.POLZA_STT_MODEL, config.POLZA_STT_FALLBACK_MODEL, config.POLZA_STT_SECOND_FALLBACK_MODEL
+        ] * 3 + [config.POLZA_STT_MODEL]
+
+
+def test_interview_has_five_questions_and_closes_on_confirmable_passport(monkeypatch):
+    from app.schemas import AIResponse, Passport
+    from app.services import llm
+    turns = []
+
+    async def simulate(kind, context, history, text):
+        turns.append(text)
+        if text == 'Передаю полное описание':
+            return AIResponse(reply='А какой ещё канал нужен?', passport=Passport(
+                industry='Розница', process='Продвижение', pain='Нет рекламы', goal='400 000 ₽ в месяц',
+                kpi=['Выручка за месяц по данным 1С'], skills=['1С', 'настройка рекламы'],
+                constraints='Рекламные расходы 50 000 ₽', budget_rub=None,
+            )), {}
+        return AIResponse(reply='Это проверяемый ответ. Есть ещё вопросы?'), {}
+
+    monkeypatch.setattr(llm, 'configured', lambda: True)
+    monkeypatch.setattr(llm, 'respond', simulate)
+    with TestClient(app) as client:
+        create(client, 'customer')
+        chat = client.post('/api/chats', headers=H).json()
+        path = '/api/chats/'+chat['id']+'/messages'
+
+        def send(text):
+            response = client.post(path, headers=H, json={'text':text})
+            assert response.is_success, response.text
+            return response.json()['messages'][-1]
+
+        for command in ('/готово', '/ready'):
+            assert client.post(path, headers=H, json={'text':command}).status_code == 422
+        assert not turns
+        assert send('О какой сумме речь?')['text'] == 'Это проверяемый ответ.'
+        questions = [send('Данных пока недостаточно')['text'] for _ in range(5)]
+        assert all(text.count('?') == 1 for text in questions)
+        assert len(set(questions)) == 5
+        assert 'работу исполнителя' in questions[3] and 'Расходы на рекламу' in questions[3]
+        incomplete = send('Данных пока недостаточно')
+        assert incomplete['passport_report'] and 'компетенции' in incomplete['text'] and '?' not in incomplete['text']
+        assert send('Позже уточню')['text'] == 'Это проверяемый ответ.'
+        complete = send('Передаю полное описание')
+        assert complete['passport_report'] and 'паспорт' in complete['text'] and '?' not in complete['text']
+        assert send('Хорошо')['text'] == 'Это проверяемый ответ.'
+        saved = client.get(path).json()['messages']
+        assert [msg for msg in saved if msg.get('passport_report')] == [incomplete, complete]
+        project = client.get('/api/projects').json()[0]
+        assert project['confirmation_gaps'] == [] and project['passport']['budget_rub'] is None
+        assert client.post(f"/api/projects/{project['id']}/confirm", headers=H).is_success
+
+
+def test_private_avatar_reencoded_and_removable():
+    pixels = BytesIO()
+    Image.new('RGB', (480, 300), '#aa3227').save(pixels, format='PNG')
+    headers = {**H, 'Content-Type':'image/png'}
+    with TestClient(app) as owner, TestClient(app) as outsider, TestClient(app) as anonymous:
+        _, email, password = create(owner, 'customer')
+        create(outsider, 'provider')
+        assert owner.put('/api/me/avatar', headers=headers, content=b'invalid').status_code == 422
+        first = owner.put('/api/me/avatar', headers=headers, content=pixels.getvalue())
+        assert first.is_success
+        path = first.json()['avatar_url']
+        assert outsider.get(path).status_code == 404
+        assert anonymous.get(path).status_code == 401
+        response = owner.get(path)
+        assert response.headers['Content-Type'] == 'image/webp'
+        with Image.open(BytesIO(response.content)) as avatar:
+            assert avatar.size == (256, 256)
+        second = owner.put('/api/me/avatar', headers=headers, content=pixels.getvalue())
+        assert second.json()['avatar_url'] != path
+        owner.post('/api/auth/logout', headers=H)
+        assert owner.post('/api/auth/login', headers=H, json={'email':email,'password':password}).json()['avatar_url'] == second.json()['avatar_url']
+        assert owner.delete('/api/me/avatar', headers=H).json()['avatar_url'] is None
+        assert owner.get(path).status_code == 404

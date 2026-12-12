@@ -74,8 +74,8 @@ def prepare_audio(data):
             channels, width, rate, count, *_ = original.getparams()
             if channels not in (1,2) or width != 2 or not 8000 <= rate <= 48000:
                 raise AttachmentError('Нужен WAV PCM 16 бит, 8–48 кГц, моно или стерео')
-            if not 0 < count <= 60*rate:
-                raise AttachmentError('Длительность WAV должна быть от одного отсчёта до 60 секунд')
+            if not 0 < count <= 300*rate:
+                raise AttachmentError('Длительность WAV должна быть от одного отсчёта до 5 минут')
             frames = original.readframes(count)
             if len(frames) != count*channels*width:
                 raise AttachmentError('Аудиофайл обрывается до конца записи')

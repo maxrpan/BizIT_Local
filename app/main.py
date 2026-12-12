@@ -21,7 +21,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from app import config, models as m, schemas as s, telegram
 from app.db import Base, SessionLocal, engine, get_db
-from app.services import assessment, attachments, auth, chat_files, context, deals as deal_policy, llm, matching, pilots, private_files, registry, tts
+from app.services import assessment, attachments, auth, avatars, chat_files, context, deals as deal_policy, interview, llm, matching, pilots, private_files, registry, tts
 from app.services.auth import COOKIE, digest, get_user
 from app.sandbox import router as sandbox_router
 from app import evidence
@@ -94,6 +94,8 @@ def public_user(u, db):
             profile = {'company': business.company, 'industry': business.industry}
     result = {'id':u.id,'name':u.name,'email':u.email,'role':u.role,'profile':profile,
               'can_review_evidence':evidence.can_review(u)}
+    revision = db.scalar(select(m.UserAvatar.revision).where(m.UserAvatar.user_id == u.id))
+    result['avatar_url'] = '/api/me/avatar?v='+revision if revision else None
     if u.role == 'provider':
         result['profile_completeness'] = assessment.provider_completeness(profile)
     return result
@@ -134,6 +136,37 @@ def logout(request:Request,response:Response,db:DBSession=Depends(get_db)):
     response.delete_cookie(COOKIE,path='/'); return {'ok':True}
 @app.get('/api/me')
 def me(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)): return public_user(u, db)
+@app.get('/api/me/avatar')
+def get_avatar(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    avatar = db.get(m.UserAvatar, u.id)
+    if not avatar:
+        raise HTTPException(404, 'Фото профиля не задано')
+    return Response(content=avatar.pixels, media_type='image/webp')
+
+
+@app.put('/api/me/avatar')
+async def put_avatar(request:Request,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    mime = request.headers.get('content-type', '').partition(';')[0].strip().lower()
+    if mime not in avatars.FORMATS:
+        raise HTTPException(415, 'Выберите JPG, PNG или WebP.')
+    data = await read_attachment(request, avatars.MAX_BYTES)
+    try:
+        pixels = await run_in_threadpool(avatars.normalize, data, mime)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    db.execute(update(m.User).where(m.User.id == u.id).values(name=m.User.name))
+    db.merge(m.UserAvatar(user_id=u.id, pixels=pixels, revision=str(uuid4())))
+    db.commit()
+    return public_user(u, db)
+
+
+@app.delete('/api/me/avatar')
+def delete_avatar(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    db.execute(delete(m.UserAvatar).where(m.UserAvatar.user_id == u.id))
+    db.commit()
+    return public_user(u, db)
+
+
 @app.put('/api/me/role')
 def role(body:s.Role,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     u.role=body.role; db.commit(); return public_user(u, db)
@@ -257,12 +290,14 @@ def messages(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
     rows = db.execute(select(m.Message,m.MessageFollowUp).outerjoin(m.MessageFollowUp)
                       .where(m.Message.chat_id==cid).order_by(m.Message.created_at,m.Message.id))
-    return {'chat':chat_out(c),'messages':[message_out(message,u.id,follow_up) for message,follow_up in rows]}
+    report_ids = c.context.get('interview', {}).get('report_ids', ())
+    return {'chat':chat_out(c),'messages':[message_out(message,u.id,follow_up,report_ids) for message,follow_up in rows]}
 
 
-def message_out(message, user_id, follow_up=None):
+def message_out(message, user_id, follow_up=None, report_ids=()):
     return {'id': message.id, 'role': message.role, 'text': message.text,
             **({'follow_up':follow_up.content} if follow_up else {}),
+            **({'passport_report':True} if message.id in report_ids else {}),
             'mine': message.author_id == user_id, 'created_at': message.created_at.isoformat() + 'Z'}
 
 
@@ -344,8 +379,10 @@ async def transcribe_voice(db, user, cid, data, mime):
     primary = config.POLZA_STT_MODEL
     if not primary:
         raise HTTPException(503, 'Расшифровка отключена в локальных настройках.')
-    routes = dict.fromkeys(filter(None, (primary, config.POLZA_STT_FALLBACK_MODEL)))
-    for model in routes:
+    first_backup = config.POLZA_STT_FALLBACK_MODEL
+    backups = (first_backup, config.POLZA_STT_SECOND_FALLBACK_MODEL) if first_backup else ()
+    routes = tuple(dict.fromkeys(filter(None, (primary, *backups))))
+    for index, model in enumerate(routes):
         lock_member(db, user, cid)
         usage = charge_ai_call(db, user, model)
         db.commit()
@@ -354,7 +391,7 @@ async def transcribe_voice(db, user, cid, data, mime):
         except attachments.VoiceError as error:
             usage.status = 'error'
             db.commit()
-            if error.allow_fallback and model == primary and len(routes) > 1:
+            if error.allow_fallback and index + 1 < len(routes):
                 continue
             return JSONResponse({'detail': str(error), 'retryable': error.retryable}, status_code=error.status)
         usage.status = 'ok'
@@ -509,10 +546,13 @@ async def message_speech(cid, mid, automatic, u, db, *, join_prefetch=False):
 async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
     if not body.text.strip(): raise HTTPException(422,'Пустое сообщение')
+    if c.kind != 'project' and body.text.strip().casefold() in ('/готово','/ready'):
+        raise HTTPException(422,'Черновик обновляется в обычном диалоге. Напишите о задаче или дополните паспорт в форме.')
     key = (cid, str(body.request_id)) if body.request_id else None
     if key or c.kind != 'project':
         c = lock_member(db, u, cid)
     record = db.get(m.ChatSend, key) if key else None
+    report_ids = c.context.get('interview', {}).get('report_ids', ())
     fingerprint = digest(body.text)
     if record:
         if record.fingerprint != fingerprint:
@@ -520,7 +560,7 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         if record.user_message_id:
             identifiers = [record.user_message_id, record.reply_id]
             return {'ok': True, 'messages': [
-                message_out(db.get(m.Message, mid), u.id, db.get(m.MessageFollowUp, mid))
+                message_out(db.get(m.Message, mid), u.id, db.get(m.MessageFollowUp, mid), report_ids)
                 for mid in identifiers if mid
             ]}
         if record.attempt_id and record.updated_at > m.now() - timedelta(seconds=llm.TIMEOUT + 15):
@@ -552,7 +592,11 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     reply_count = db.scalar(select(func.count()).select_from(m.Message).where(
         m.Message.chat_id == cid,m.Message.role == 'assistant',
     ))
-    model_context['offer_choices'] = llm.offer_choices(prompt_context,reply_count,body.text)
+    diagnostic_draft = c.kind == 'diagnostic' and prompt_context['status'] != 'confirmed'
+    interview_state = c.context.get('interview', {})
+    model_context['offer_choices'] = c.kind == 'scoring' and llm.offer_choices(prompt_context,reply_count,body.text)
+    if diagnostic_draft:
+        model_context['interview'] = {key:value for key,value in interview_state.items() if key != 'report_ids'}
     if memory.get('summary'):
         model_context['conversation_summary'] = memory['summary']
     pending = []
@@ -595,6 +639,7 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         not c or c.kind not in visible_chat_kinds(u.role)
         or (key and (not record or record.attempt_id != attempt))
         or c.context.get('conversation', {}) != memory
+        or c.context.get('interview', {}) != interview_state
         or context.build_context(c.kind, c.context, project) != prompt_context
         or (latest.id if latest else None) != last_message_id
     ):
@@ -605,7 +650,7 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         db.commit()
         return JSONResponse({'detail': 'Чат изменился во время ответа AI.', 'retryable': retryable},
                             status_code=409)
-    if not last_message_id and not project and body.text.strip().casefold() != '/готово':
+    if not last_message_id and not project:
         c.title = ' '.join(body.text.split())[:64]
     user_message.created_at = m.now()
     reply = m.Message(id=str(uuid4()), chat_id=cid, role='assistant', text=answer.reply,
@@ -627,6 +672,15 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         elif project.passport != passport:
             project.passport = passport
             project.version += 1
+    if diagnostic_draft:
+        state, reply.text, show_report = interview.advance(
+            c.context['passport'] if answer.passport is not None else prompt_context['passport'],
+            c.context.get('conflicts', {}),
+            interview_state, answer.reply, user_question=body.text.rstrip().endswith('?'),
+        )
+        if show_report:
+            state['report_ids'] = [*state.get('report_ids', []), reply.id]
+        c.context = {**c.context, 'interview':state}
     if answer.provider is not None:
         c.context = context.merge_draft(prompt_context, 'provider', answer.provider)
     if answer.prototype_config is not None and prompt_context['status'] == 'confirmed':
@@ -638,13 +692,15 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
             'summary': answer.conversation_summary.strip(),
             'covered': memory.get('covered', 0) + len(pending),
         }
+    if interview_state and not diagnostic_draft:
+        c.context = {**c.context, 'interview':interview_state}
     if memory:
         c.context = {**c.context, 'conversation': memory}
     db.commit()
     if body.automatic_speech and speech_enabled():
         speech_prefetches[reply.id] = asyncio.create_task(prefetch_speech(cid, reply.id, u.id))
     return {'ok': True, 'context': chat_out(c)['context'],
-            'messages': [message_out(user_message, u.id), message_out(reply, u.id, follow_up)]}
+            'messages': [message_out(user_message, u.id), message_out(reply, u.id, follow_up, c.context.get('interview', {}).get('report_ids', ()))]}
 @app.put('/api/me/provider-profile')
 def provider_profile(body:s.ProviderProfile,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     if u.role!='provider': raise HTTPException(403,'Выберите роль исполнителя')

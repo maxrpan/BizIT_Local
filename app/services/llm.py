@@ -23,7 +23,7 @@ def require_configuration():
 
 def offer_choices(prompt_context, previous_replies, text):
     normalized = text.casefold()
-    if normalized.strip() == '/готово' or prompt_context.get('status') == 'confirmed':
+    if prompt_context.get('status') == 'confirmed':
         return False
     if re.search(r'\bбез вариант\w*\b', normalized):
         return False
@@ -58,20 +58,16 @@ async def respond(kind, context, history, text):
         'что ранее указанное значение нужно очистить. Нулевой бюджет сохраняй как 0.'
     )
     if context.get('status') == 'confirmed':
-        patch_instruction += '\nПаспорт подтверждён. Отвечай на вопросы; для изменения предложи открыть новую редакцию.'
-    patch_instruction += (
-        '\nПредставляйся как ассистент BizIT. Не называй модели и поставщиков. '
-        'В режиме интервью задай только один уточняющий вопрос, если нужно. '
-        'Остальной текст ответа умести в два коротких предложения.'
-    )
-    if text.strip().casefold() == '/готово':
-        subject = 'ТЗ' if kind == 'diagnostic' else 'профиля исполнителя'
+        patch_instruction += '\nПаспорт подтверждён. Отвечай на вопросы пользователя без продолжения интервью. Для изменения предложи открыть новую редакцию.'
+    patch_instruction += '\nПредставляйся как ассистент BizIT. Не называй модели и поставщиков.'
+    if 'interview' in context:
         patch_instruction += (
-            f'\nСформируй в reply черновик {subject} по собранным данным. '
-            'Для ТЗ укажи проблему, требования, желаемый результат, проверку успеха и открытые вопросы. '
-            'Для профиля укажи заявленные навыки, опыт, условия и пробелы. '
-            'Пометь неизвестное и не продолжай интервью в этой реплике.'
+            '\nИзвлеки данные из новой реплики с учётом последнего заданного вопроса. '
+            'Уточнения формирует сервер. В reply оставь короткое пояснение или ответ на прямой вопрос пользователя '
+            'без встречных вопросов и без заявления, что паспорт подтверждён.'
         )
+    elif kind == 'scoring':
+        patch_instruction += '\nВ режиме интервью задай не более одного уточняющего вопроса. Остальное умести в два коротких предложения.'
     if context.get('messages_to_summarize'):
         patch_instruction += (
             '\nОбнови conversation_summary: объедини прежнюю сводку и только messages_to_summarize. '

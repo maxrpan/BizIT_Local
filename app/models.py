@@ -15,6 +15,16 @@ class User(Base):
     role: Mapped[str]=mapped_column(String(20),default='unselected')
     profile: Mapped[dict]=mapped_column(JSON,default=dict)
     created_at: Mapped[datetime]=mapped_column(DateTime,default=now)
+
+
+
+class UserAvatar(Base):
+    __tablename__ = 'user_avatars'
+    user_id: Mapped[str] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    pixels: Mapped[bytes] = mapped_column(LargeBinary)
+    revision: Mapped[str] = mapped_column(String(36))
+
+
 class BusinessProfile(Base):
     __tablename__ = 'business_profiles'
     user_id: Mapped[str] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)

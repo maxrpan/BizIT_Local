@@ -35,8 +35,9 @@ def manual_passport(passport, stored=None):
         'source': 'manual',
         'field_sources': {field: 'manual' for field, value in passport.items() if known(value)},
     }
-    if stored and 'conversation' in stored:
-        data['conversation'] = stored['conversation']
+    for key in ('conversation', 'interview'):
+        if stored and key in stored:
+            data[key] = stored[key]
     return data
 
 

@@ -36,7 +36,10 @@ def test_workflow(monkeypatch):
         assert b.put('/api/me/provider-profile',json=p.model_dump(),headers=H).status_code==200
         c=a.post('/api/chats',headers=H).json();cid=c['id']
         assert b.get(f'/api/chats/{cid}/messages').status_code==404
-        assert a.post(f'/api/chats/{cid}/messages',json={'text':'test'},headers=H).status_code==200
+        first = a.post(f'/api/chats/{cid}/messages',json={'text':'test'},headers=H)
+        assert first.status_code == 200
+        first_reply = first.json()['messages'][-1]
+        assert first_reply['passport_report']
         project=a.get('/api/projects').json()[0];pid=project['id']
         assert a.post(f'/api/projects/{pid}/confirm',headers=H).status_code==200
         assert outsider.get(f'/api/projects/{pid}/matches').status_code==404
@@ -54,7 +57,7 @@ def test_workflow(monkeypatch):
         brief = f'/api/chats/{joint}/brief'
         shared = b.get(brief).json()
         assert shared['diagnostic'] == [
-            {'role':'user','text':'test'}, {'role':'assistant','text':'Черновик готов'},
+            {'role':'user','text':'test'}, {'role':'assistant','text':first_reply['text']},
         ]
         assert shared['passport']['kpi'] == ['≤ 1 min']
         assert a.get(brief).json()['diagnostic'] == shared['diagnostic']
@@ -985,20 +988,19 @@ def test_follow_up_saved_in_history_and_idempotent_reply(monkeypatch):
     mock_model(monkeypatch,clarify)
     with TestClient(app) as client, TestClient(app) as outsider:
         create(outsider,'customer')
-        for role in ('customer','provider'):
-            create(client,role)
-            cid = client.post('/api/chats',headers=H).json()['id']
-            endpoint = f'/api/chats/{cid}/messages'
-            body = {'text':'Расскажу о команде','request_id':str(uuid4())}
-            reply = client.post(endpoint,json=body,headers=H).json()['messages'][-1]
-            assert reply['follow_up'] == question
-            assert client.post(endpoint,json=body,headers=H).json()['messages'][-1] == reply
-            assert client.get(endpoint).json()['messages'][-1] == reply
-            assert outsider.get(endpoint).status_code == 404
-            normal = client.post(endpoint,json={'text':'Расскажите подробнее'},headers=H).json()
-            assert 'follow_up' not in normal['messages'][-1]
-            requested = client.post(endpoint,json={'text':'Нужен вопрос с вариантами'},headers=H).json()
-            assert requested['messages'][-1]['follow_up'] == question
-            custom = client.post(endpoint,json={'text':'После согласования графика'},headers=H).json()
-            assert custom['messages'][0]['text'] == 'После согласования графика'
-            assert 'follow_up' not in custom['messages'][-1]
+        create(client,'provider')
+        cid = client.post('/api/chats',headers=H).json()['id']
+        endpoint = f'/api/chats/{cid}/messages'
+        body = {'text':'Расскажу о команде','request_id':str(uuid4())}
+        reply = client.post(endpoint,json=body,headers=H).json()['messages'][-1]
+        assert reply['follow_up'] == question
+        assert client.post(endpoint,json=body,headers=H).json()['messages'][-1] == reply
+        assert client.get(endpoint).json()['messages'][-1] == reply
+        assert outsider.get(endpoint).status_code == 404
+        normal = client.post(endpoint,json={'text':'Расскажите подробнее'},headers=H).json()
+        assert 'follow_up' not in normal['messages'][-1]
+        requested = client.post(endpoint,json={'text':'Нужен вопрос с вариантами'},headers=H).json()
+        assert requested['messages'][-1]['follow_up'] == question
+        custom = client.post(endpoint,json={'text':'После согласования графика'},headers=H).json()
+        assert custom['messages'][0]['text'] == 'После согласования графика'
+        assert 'follow_up' not in custom['messages'][-1]

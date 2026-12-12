@@ -83,6 +83,11 @@ def test_speech_access_inflight_cache_and_hard_deletion(monkeypatch):
         create(outsider, 'customer')
         assert second.post('/api/auth/login', headers=H, json={'email': email, 'password': password}).is_success
         cid, path = chat(client)
+        project = client.put(path+'/passport', headers=H, json={
+            'industry':'Торговля','process':'Учёт','pain':'Ручной ввод',
+            'goal':'Учёт','skills':['CRM'],'kpi':['1 минута'],
+        }).json()
+        assert client.post(f"/api/projects/{project['id']}/confirm", headers=H).is_success
         sent = client.post(path+'/messages', headers=H, json={'text':'Опишем задачу', 'request_id':str(uuid4())})
         user_message, reply = sent.json()['messages']
         url = f"{path}/messages/{reply['id']}/speech"
@@ -151,7 +156,7 @@ def test_automatic_speech_starts_before_playback_request(monkeypatch):
             resume.set()
         assert playback.result(timeout=8).content == audio
         assert client.post(url, headers=H).content == audio
-        assert calls == ['Уточните срок.']
+        assert calls == [reply['text']]
 
 
 def test_speech_binary_and_brief_outcome(monkeypatch):
