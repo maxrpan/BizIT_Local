@@ -1166,9 +1166,15 @@ function pilotSubmissionCard(submission,metrics) {
 
 function xpPanel(history) {
     const names = {pilot_accepted:'Принятый пилот',kpi_confirmed:'Подтверждённые KPI'};
-    return panel('XP · '+history.total,
-        ...(history.events.length ? history.events.map(event => txt('+'+event.points+' XP · '+names[event.kind])) :
-            [txt('Начисления появятся после приёмки пилота.')]));
+    const breakdown = Object.entries(names).map(([kind,label]) => {
+        const points = history.events.filter(event => event.kind === kind).reduce((sum,event) => sum + event.points,0);
+        return el('div',{class:'profile-xp-row'},el('span',{},label),el('strong',{},points+' XP'),
+            el('progress',{max:Math.max(history.total,1),value:points,'aria-label':label}));
+    });
+    return el('section',{class:'panel profile-xp'},el('h2',{},'Опыт'),el('strong',{class:'profile-xp-total'},history.total+' XP'),
+        history.events.length ? el('div',{class:'entry-list'},...breakdown) : txt('Начисления появятся после приёмки пилота.'),
+        history.events.length ? el('details',{},el('summary',{},'История начислений'),
+            ...history.events.map(event => txt('+'+event.points+' XP · '+(names[event.kind] || event.kind)))) : null);
 }
 
 function projectBrief(chatId) {
@@ -1192,11 +1198,10 @@ function projectBrief(chatId) {
             await refresh();
         })) : null;
         const demo = brief.sandbox_url ? el('a',{class:'demo-link',href:brief.sandbox_url,target:'_blank',rel:'noopener'},
-            'Открыть демо в песочнице') : brief.can_create_sandbox ? btn('Подготовить демо накладных',wrap(async () => {
-            const result = await api('/projects/'+brief.project_id+'/sandbox','POST',{project_version:brief.version});
-            await refresh();
-            location.assign(result.url);
-        })) : txt('Демо появится здесь после выдачи доступа заказчиком.');
+            'Открыть демо в песочнице') : brief.can_create_sandbox ? [
+                sandboxButton('Подготовить демо по заявкам',brief.project_id,brief.version,{template:'acquisition_v1'}),
+                sandboxButton('Подготовить демо накладных',brief.project_id,brief.version),
+            ] : txt('Демо появится здесь после выдачи доступа заказчиком.');
         const giveAccess = brief.sandbox_grant ? btn('Открыть доступ к демо',wrap(async () => {
             if (!window.confirm('Открыть исполнителю доступ к песочнице на 24 часа? Проверьте, что загруженные данные подходят для демонстрации.')) return;
             const grant = brief.sandbox_grant;
@@ -1309,17 +1314,23 @@ function projectCard(project, context, editor, signal) {
 function invoicePilotControls(project, context) {
     const suggestion = context.prototype_suggestion;
     const config = suggestion?.project_version === project.version ? suggestion.config : null;
-    const description = config ? txt('Предложение AI: '+config.title) : txt('Шаблон для синтетических текстовых накладных.');
-    const create = btn('Открыть песочницу накладных',wrap(async () => {
+    return panel('AI Pilot',config ? txt('Предложение AI: '+config.title) : null,
+        el('div',{class:'row'},
+            sandboxButton('Песочница накладных',project.id,project.version,config || {template:'text_invoice_v1'}),
+            sandboxButton('Демо по заявкам',project.id,project.version,{template:'acquisition_v1'})));
+}
+
+function sandboxButton(label,projectId,version,config) {
+    const create = btn(label,wrap(async () => {
         create.disabled = true;
         try {
-            const result = await api('/projects/'+project.id+'/sandbox','POST',{
-                project_version:project.version,...(config ? {config} : {})
+            const result = await api('/projects/'+projectId+'/sandbox','POST',{
+                project_version:version,...(config ? {config} : {})
             });
             location.assign(result.url);
         } finally { create.disabled = false; }
     }));
-    return panel('AI Pilot',description,create);
+    return create;
 }
 
 function sharedTask(card) {
@@ -1366,34 +1377,74 @@ function publicationControls(project) {
 }
 
 function opportunitiesPanel() {
-    const output = el('div',{class:'entry-list'});
-    const load = btn('Показать подходящие задачи',wrap(async () => {
+    const output = el('div',{class:'opportunity-grid'});
+    const status = el('p',{class:'opportunities-status',role:'status'});
+    const count = el('span',{class:'opportunities-count',hidden:''});
+    const load = btn('Обновить',() => refreshTasks(),'opportunities-refresh');
+    async function refreshTasks() {
         load.disabled = true;
+        status.textContent = 'Загружаем задачи…';
         try {
             const cards = await api('/opportunities');
-            output.replaceChildren(...cards.map(card => {
-                const state = {applied:'Отклик отправлен',invited:'Есть приглашение. Откройте раздел откликов и приглашений.',
-                    negotiation:'Общий чат открыт'};
-                let action = null;
-                if (card.engagement) action = txt(state[card.engagement] || 'Задача уже в работе');
-                else if (card.unknown.length) action = txt('Уточнить перед откликом: '+card.unknown.join(', '));
-                else {
-                    action = btn('Откликнуться',wrap(async () => {
-                        action.disabled = true;
-                        try {
-                            await api('/opportunities/'+card.project_id+'/apply','POST',
-                                {version:card.version,publication_id:card.publication_id});
-                            await render();
-                        } finally { action.disabled = false; }
-                    }), 'primary');
-                }
-                return panel(card.title,...sharedTask(card),
-                    txt('Соответствие по заявленным данным: '+card.score+'–'+card.score_max+' из 100'),action);
-            }));
-            if (!cards.length) output.append(txt('Подходящих опубликованных задач пока нет.'));
+            output.replaceChildren(...cards.map(opportunityCard));
+            count.textContent = cards.length;
+            count.hidden = !cards.length;
+            status.textContent = cards.length ? '' : 'Подходящих опубликованных задач пока нет.';
+        } catch (error) {
+            status.textContent = error.message;
         } finally { load.disabled = false; }
-    }));
-    return panel('Опубликованные задачи',load,output);
+    }
+    refreshTasks();
+    return el('section',{class:'opportunities',id:'profile-orders'},el('div',{class:'opportunities-header'},
+        el('div',{class:'opportunities-title'},el('h2',{},'Подходящие заказы'),count),load),status,output);
+}
+
+function initialsAvatar(name) {
+    return el('span',{class:'match-avatar','aria-hidden':'true'},
+        name.trim().split(/\s+/).slice(0,2).map(word=>word[0] || '').join('').toUpperCase() || '•');
+}
+
+function matchRange(low, high) {
+    return el('div',{class:'match-chart'},
+        el('div',{class:'match-score'},el('span',{},'Соответствие'),el('strong',{},low+'–'+high+' / 100')),
+        el('div',{class:'match-range','aria-hidden':'true'},el('progress',{max:100,value:high}),el('progress',{max:100,value:low})));
+}
+
+function opportunityCard(card) {
+    const labels = {applied:'Отклик отправлен',invited:'Получено приглашение',negotiation:'Общий чат открыт'};
+    const actions = el('div',{class:'match-actions','aria-live':'polite'});
+    const state = card.engagement;
+    const related = deals.find(deal => deal.project_id === card.project_id && deal.status === state);
+    if (related?.chat_id) actions.append(btn('Открыть чат',wrap(() => openChat(related.chat_id)), 'primary'));
+    else if (state === 'invited') actions.append(el('a',{class:'match-status',href:'#profile-invitations'},labels.invited));
+    else if (state) actions.append(el('span',{class:'match-status'},labels[state] || 'Заказ в работе'));
+    else if (!card.unknown.length) {
+        const apply = btn('Откликнуться',wrap(async () => {
+            apply.disabled = true;
+            try {
+                await api('/opportunities/'+card.project_id+'/apply','POST',
+                    {version:card.version,publication_id:card.publication_id});
+                actions.replaceChildren(el('span',{class:'match-status'},labels.applied));
+                await refresh();
+            } finally { apply.disabled = false; }
+        }), 'primary');
+        actions.append(apply);
+    }
+    const money = card.budget_rub === 0 ? 'Бесплатный пилот' : card.budget_rub == null ? 'Не указан' :
+        new Intl.NumberFormat('ru-RU').format(card.budget_rub)+' ₽';
+    return el('article',{class:'match-card opportunity-card'},
+        el('div',{class:'match-heading'},initialsAvatar(card.industry || card.title),el('div',{},
+            card.industry ? el('small',{},card.industry) : null,el('h3',{},card.title))),
+        card.summary ? el('p',{class:'opportunity-summary'},card.summary) : null,
+        el('dl',{class:'match-facts'},
+            el('div',{class:'opportunity-budget'},el('dt',{},'Бюджет пилота'),el('dd',{},money)),
+            el('div',{},el('dt',{},'Срок'),el('dd',{},card.deadline_days == null ? 'Не указан' : card.deadline_days+' дн.'))),
+        card.skills?.length ? el('ul',{class:'profile-chips','aria-label':'Требуемые навыки'},
+            ...card.skills.map(skill=>el('li',{},skill))) : null,
+        el('footer',{class:'opportunity-footer'},matchRange(card.score,card.score_max),
+            card.unknown.length ? el('details',{},el('summary',{},'Что уточнить'),
+                el('ul',{},...card.unknown.map(item=>el('li',{},item)))) : null,
+            actions));
 }
 
 function isIncomingDeal(deal) {
@@ -1404,28 +1455,60 @@ function isIncomingDeal(deal) {
 function dealCard(deal) {
     const incoming = isIncomingDeal(deal);
     const pending = ['invited','applied'].includes(deal.status);
-    const sender = deal.status === 'invited' ? deal.customer_id : deal.provider_id;
-    const label = {invited:'Приглашение',applied:'Отклик',cancelled:'Отменено',declined:'Отклонено'};
-    const publication = deal.terms.publication;
-    const passport = deal.terms.passport;
+    const application = deal.status === 'applied' || !!deal.terms.publication;
+    const sender = application ? deal.provider_id : deal.customer_id;
+    const task = deal.terms.publication || deal.terms.passport || {};
+    const direction = (sender === me.id ? 'Исходящий' : 'Входящий') + ' отклик';
+    const kind = application ? direction : (sender === me.id ? 'Исходящее' : 'Входящее') + ' приглашение';
+    const statuses = {negotiation:'Общий чат открыт',agreed:'Условия согласованы',
+        in_progress:'Пилот в работе',review:'Пилот на проверке',accepted:'Пилот принят',
+        rejected:'Пилот отклонён',cancelled:'Отменено',declined:'Отклонено'};
+    const status = pending ? (incoming ? 'Ждёт вашего решения' : 'Ожидает ответа') :
+        statuses[deal.status] || (deal.chat_id ? 'Общий чат открыт' : 'Завершено');
+    const tone = incoming ? 'attention' : pending ? 'waiting' :
+        ['declined','cancelled','rejected'].includes(deal.status) ? 'closed' : 'active';
+    const name = deal.counterparty_name || (me.id === deal.customer_id ? deal.terms.provider_name : null);
+    const title = task.title || (task.industry ? 'Задача · '+task.industry : 'Проект '+deal.project_id.slice(0,8));
+    const description = task.summary || task.goal;
+    const budget = task.budget_rub === 0 ? 'Бесплатный пилот' : task.budget_rub == null ? 'Не указан' :
+        new Intl.NumberFormat('ru-RU').format(task.budget_rub)+' ₽';
     const consent = deal.terms.consent_id ? {consent_id:deal.terms.consent_id} : undefined;
+    const actions = el('footer',{class:'deal-card-actions'});
+    let responding = false;
     async function respond(action) {
-        const result = await api('/deals/'+deal.id+'/'+action,'POST',consent);
-        await refresh();
-        if (action === 'accept') await openChat(result.chat_id);
-        else await render();
+        if (responding) return;
+        responding = true;
+        const buttons = [...actions.querySelectorAll('button')];
+        buttons.forEach(button => {button.disabled = true;});
+        try {
+            const result = await api('/deals/'+deal.id+'/'+action,'POST',consent);
+            await refresh();
+            if (action === 'accept') await openChat(result.chat_id);
+            else await render();
+        } finally {
+            responding = false;
+            buttons.forEach(button => {button.disabled = false;});
+        }
     }
-    return panel(label[deal.status] || 'Проектный чат',
-        publication ? el('b',{},publication.title) : null,
-        deal.terms.provider_name && me.id === deal.customer_id ? txt(deal.terms.provider_name) : null,
-        ...(publication ? sharedTask(publication) : passport ? sharedTask({...passport,summary:passport.goal}) : [txt('Проект '+deal.project_id.slice(0,8))]),
-        pending && incoming ? el('div',{class:'row'},
-            btn(deal.status === 'applied' ? 'Принять отклик' : 'Принять приглашение',wrap(() => respond('accept')),'primary'),
-            btn('Отклонить',wrap(() => respond('decline')))) : null,
-        pending && !incoming ? txt('Ожидает согласия') : null,
-        pending && sender === me.id ? btn(deal.status === 'applied' ? 'Отозвать отклик' : 'Отозвать приглашение',
-            wrap(() => respond('cancel'))) : null,
-        deal.chat_id ? btn('Открыть чат',wrap(() => openChat(deal.chat_id))) : null);
+    if (pending && incoming) actions.append(
+        btn(application ? 'Принять отклик' : 'Принять приглашение',wrap(() => respond('accept')),'primary'),
+        btn('Отклонить',wrap(() => respond('decline'))));
+    if (pending && sender === me.id) actions.append(
+        btn(application ? 'Отозвать отклик' : 'Отозвать приглашение',wrap(() => respond('cancel'))));
+    if (deal.chat_id) actions.append(btn('Открыть чат',wrap(() => openChat(deal.chat_id)),'primary'));
+    return el('article',{class:'deal-card','data-tone':tone},
+        el('header',{class:'deal-card-top'},initialsAvatar(name || task.industry || title),
+            el('div',{class:'deal-card-title'},el('small',{},kind),el('h3',{},title),
+                name ? el('small',{},(me.id === deal.customer_id ? 'Исполнитель · ' : 'Заказчик · ')+name) : null),
+            el('span',{class:'deal-badge'},status)),
+        description ? el('details',{class:'deal-description'},el('summary',{},'Описание задачи'),txt(description)) : null,
+        el('dl',{class:'deal-facts'},
+            el('div',{},el('dt',{},'Бюджет пилота'),el('dd',{},budget)),
+            el('div',{},el('dt',{},'Срок'),el('dd',{},task.deadline_days == null ? 'Не указан' : task.deadline_days+' дн.')),
+            task.title && task.industry ? el('div',{},el('dt',{},'Отрасль'),el('dd',{},task.industry)) : null),
+        task.skills?.length ? el('ul',{class:'profile-chips','aria-label':'Требуемые навыки'},
+            ...task.skills.map(skill=>el('li',{},skill))) : null,
+        actions);
 }
 
 function matchCard(candidate, invite) {
@@ -1471,13 +1554,10 @@ function matchCard(candidate, invite) {
         activeDeal = deal;
         renderActions();
     }
-    const initials = candidate.name.split(/\s+/).slice(0,2).map(word=>word[0]).join('').toUpperCase();
     const node = el('article',{class:'match-card'},
-        el('div',{class:'match-heading'},el('span',{class:'match-avatar','aria-hidden':'true'},initials),
+        el('div',{class:'match-heading'},initialsAvatar(candidate.name),
             el('h3',{},candidate.name)),
-        el('div',{class:'match-score'},el('span',{},'Соответствие'),el('strong',{},candidate.score+'–'+candidate.score_max+' / 100')),
-        el('div',{class:'match-range','aria-hidden':'true'},
-            el('progress',{max:100,value:candidate.score_max}),el('progress',{max:100,value:candidate.score})),
+        matchRange(candidate.score,candidate.score_max),
         el('dl',{class:'match-facts'},
             el('div',{},el('dt',{},'Пилот от'),el('dd',{},price(candidate.price_min_rub))),
             el('div',{},el('dt',{},'Старт через'),el('dd',{},days(candidate.available_days)))),
@@ -1627,9 +1707,15 @@ function editDetails(title,data,fields,save) {
 function completenessCard(result) {
     if (!result) return null;
     const sections = {identity:'Команда и отрасли',competencies:'Компетенции',evidence:'Материалы',delivery:'Цена и сроки'};
-    const missing = Object.entries(sections).filter(([name]) => !result.sections[name]).map(([,label]) => label);
-    return panel('Полнота заявленного профиля · '+result.filled+' из '+result.total,
-        missing.length ? txt('Заполните: '+missing.join(', ')) : txt('Все разделы заполнены.'));
+    return el('section',{class:'profile-completeness'},
+        el('div',{class:'match-score'},el('span',{},'Заполненность профиля'),
+            el('strong',{},result.filled+' из '+result.total)),
+        el('progress',{value:result.filled,max:result.total,'aria-label':'Заполненность профиля'}),
+        el('ul',{class:'profile-checklist'},...Object.entries(sections).map(([name,label]) => {
+            const filled = result.sections[name];
+            return el('li',{class:filled ? 'complete' : ''},
+                el('span',{'aria-hidden':'true'},filled ? '✓' : '○'),label,el('small',{},filled ? 'Заполнено' : 'Не заполнено'));
+        })));
 }
 const EVIDENCE_KINDS = {portfolio:'Портфолио',demo:'Демонстрация',case:'Кейс с измеримым результатом'};
 
@@ -1703,9 +1789,9 @@ const BUSINESS_FIELDS = [['company','Организация',160], ['industry','
 async function profile(inner) {
     const customer = me.role === 'customer';
     const fields = customer ? BUSINESS_FIELDS : PROVIDER_FIELDS;
-    const xp = customer ? null : await api('/me/xp');
-    const telegramSection = await telegramProfile();
-    const proof = customer ? null : await evidencePanel();
+    const [xp, telegramSection, proof] = await Promise.all([
+        customer ? null : api('/me/xp'), telegramProfile(), customer ? null : evidencePanel(),
+    ]);
     const updateProfile = async value => {
         const body = customer ? Object.fromEntries(fields.map(([key]) => [key, value[key] ?? ''])) : value;
         me = await api(customer ? '/me/business-profile' : '/me/provider-profile', 'PUT', body);
@@ -1713,8 +1799,7 @@ async function profile(inner) {
         document.querySelector('#profile-status').textContent = 'Профиль сохранён';
     };
     const inviteCount = deals.filter(isIncomingDeal).length;
-    const invitationTitle = inviteCount ? 'Отклики и приглашения ('+inviteCount+' новых)' : 'Отклики и приглашения';
-    const projects = deals.map(dealCard);
+    const projects = [...deals].sort((a,b) => Number(isIncomingDeal(b))-Number(isIncomingDeal(a))).map(dealCard);
     const switchRole = btn('Сменить роль', async () => {
         switchRole.disabled = true;
         try {
@@ -1726,13 +1811,40 @@ async function profile(inner) {
             switchRole.disabled = false;
         }
     });
-    inner.append(...[el('h1', {}, me.name), txt(me.email+' · '+(customer ? 'Заказчик' : 'Исполнитель')), switchRole,
-        panel(customer ? 'Профиль заказчика' : 'Компетенции и портфолио',
-            readable(me.profile, fields), customer ? null : completenessCard(me.profile_completeness), editDetails('Редактировать профиль', me.profile, fields, updateProfile),
-            el('div', {id:'profile-status', role:'status'})),
-        panel(invitationTitle, ...(projects.length ? projects : [txt('Откликов и приглашений пока нет.')])),
-        customer ? null : opportunitiesPanel(), proof, me.can_review_evidence ? expertReviewPanel() : null,
-        xp ? xpPanel(xp) : null, registrySearch(),
+    const heading = customer ? me.name : me.profile.company || me.name;
+    const kind = {company:'Компания',individual:'Специалист',talent:'Talent'};
+    const skills = customer ? [] : [...new Set([...(me.profile.skills || []),
+        ...(me.profile.competencies || []).filter(item=>item.level !== 0).map(item=>item.name)])];
+    const identity = el('section',{class:'profile-identity'},
+        el('div',{class:'profile-identity-main'},initialsAvatar(heading),
+            el('div',{class:'profile-identity-text'},
+                el('span',{class:'profile-role'},customer ? 'Заказчик' : kind[me.profile.kind] || 'Исполнитель'),
+                el('h1',{},heading),txt(me.email)),
+            el('div',{class:'profile-identity-art','aria-hidden':'true'})),
+        el('div',{class:'profile-identity-footer'},
+            skills.length ? el('ul',{class:'profile-chips','aria-label':'Компетенции'},
+                ...skills.slice(0,5).map(skill=>el('li',{},skill))) : null,
+            el('div',{class:'profile-shortcuts'},
+                customer ? null : el('a',{href:'#profile-orders'},'К заказам'),
+                el('a',{href:'#profile-portfolio'},'К профилю'),
+                switchRole)));
+    const portfolio = panel(customer ? 'Профиль заказчика' : 'Компетенции и портфолио',
+        customer ? readable(me.profile,fields) : el('details',{},el('summary',{},'Данные профиля'),readable(me.profile,fields)),
+        editDetails('Редактировать профиль',me.profile,fields,updateProfile),
+        el('div',{id:'profile-status',role:'status'}));
+    const invitations = el('section',{class:'deal-inbox'},el('div',{class:'opportunities-title'},
+        el('h2',{},'Отклики и приглашения'),
+        inviteCount ? el('span',{class:'deal-badge'},inviteCount+' ждут решения') : null),
+        projects.length ? el('div',{class:'deal-grid'},...projects) : txt('Откликов и приглашений пока нет.'));
+    portfolio.id = 'profile-portfolio';
+    invitations.id = 'profile-invitations';
+    inner.classList.add('account-page');
+    inner.append(...[identity,
+        customer ? portfolio : el('div',{class:'profile-overview'},completenessCard(me.profile_completeness),xpPanel(xp)),
+        inviteCount || customer ? invitations : null,
+        customer ? null : opportunitiesPanel(), !customer && !inviteCount ? invitations : null,
+        customer ? null : portfolio, proof, me.can_review_evidence ? expertReviewPanel() : null,
+        registrySearch(),
         telegramSection, btn('Выйти', wrap(logout))].filter(Boolean));
 }
 

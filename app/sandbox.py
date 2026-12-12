@@ -1,4 +1,4 @@
-"""Authenticated endpoints for the allowlisted invoice sandbox."""
+"""Authenticated endpoints for allowlisted pilot templates."""
 from datetime import timedelta
 from io import BytesIO
 import json
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app import models as m, schemas as s
 from app.db import get_db
-from app.services import invoice_template as invoice
+from app.services import acquisition_template as acquisition, invoice_template as invoice
 from app.services.auth import digest, get_user
 
 router = APIRouter()
@@ -84,6 +84,16 @@ def create_sandbox(pid:str,body:s.SandboxCreate,user:m.User=Depends(get_user),db
         db.flush()
         db.add(m.SandboxVersion(sandbox_id=sandbox.id,version=1,config=body.config.model_dump()))
         db.commit()
+    elif 'config' in body.model_fields_set:
+        db.execute(update(m.Sandbox).where(m.Sandbox.id == sandbox.id).values(project_version=m.Sandbox.project_version))
+        versions = db.scalars(select(m.SandboxVersion).where(m.SandboxVersion.sandbox_id == sandbox.id)
+                              .order_by(m.SandboxVersion.version.desc())).all()
+        selected = next((row for row in versions if row.config.get('template','text_invoice_v1') == body.config.template), None)
+        if selected is None:
+            selected = m.SandboxVersion(sandbox_id=sandbox.id,version=versions[0].version+1,config=body.config.model_dump())
+            db.add(selected)
+            db.commit()
+        return {'id':sandbox.id,'url':f'/sandbox/{sandbox.id}?version={selected.version}'}
     return {'id':sandbox.id,'url':'/sandbox/'+sandbox.id}
 
 
@@ -103,12 +113,18 @@ def read_sandbox(sid:str,version:int|None=None,user:m.User=Depends(get_user),db:
                        .order_by(m.SandboxFeedback.created_at.desc()).limit(30)).all()
     view = {
         'owner':owner,'version':row.version,'versions':versions,'project_version':sandbox.project_version,
-        'config':row.config,'field_labels':invoice.LABELS,'sample':invoice.SAMPLE,
-        'documents':[document_out(doc) if owner else {'id':doc.id,'reviewed':doc.reviewed}
-                     for doc in documents(db,sid,row.version,reviewed_only=not owner)],
+        'config':row.config,
         'feedback':[{'author':'Заказчик' if note.author_id == project.owner_id else 'Специалист','text':note.text}
                     for note in notes],
     }
+    if is_acquisition(row):
+        view['acquisition'] = acquisition.report()
+    else:
+        view.update({
+            'field_labels':invoice.LABELS,'sample':invoice.SAMPLE,
+            'documents':[document_out(doc) if owner else {'id':doc.id,'reviewed':doc.reviewed}
+                         for doc in documents(db,sid,row.version,reviewed_only=not owner)],
+        })
     if owner:
         view['recipients'] = [{'id':uid,'name':name} for uid,name in allowed_recipients(db,project)]
         view['grants'] = [{
@@ -138,6 +154,8 @@ def revise_sandbox(sid:str,body:s.SandboxRevision,user:m.User=Depends(get_user),
 def extract_invoice(sid:str,body:s.InvoiceExtract,user:m.User=Depends(get_user),db:Session=Depends(get_db)):
     access(db,sid,user,owner_only=True,write=True)
     row = config_version(db,sid,body.version)
+    if is_acquisition(row):
+        raise HTTPException(422,'Этот шаблон использует встроенную синтетическую выборку')
     key = str(body.request_id)
     input_hash = digest(body.text)
     document = db.get(m.SandboxDocument,key)
@@ -211,7 +229,17 @@ def add_feedback(sid:str,body:s.SandboxFeedback,user:m.User=Depends(get_user),db
 @router.get('/api/sandboxes/{sid}/checks')
 def run_checks(sid:str,version:int|None=None,user:m.User=Depends(get_user),db:Session=Depends(get_db)):
     access(db,sid,user)
-    return invoice.run_fixture(config_version(db,sid,version).config['fields'])
+    return template_checks(config_version(db,sid,version))
+
+
+def is_acquisition(row):
+    return row.config.get('template') == 'acquisition_v1'
+
+
+def template_checks(row):
+    if is_acquisition(row):
+        return acquisition.run_fixture()
+    return invoice.run_fixture(row.config['fields'])
 
 
 def download(payload,filename,media_type):
@@ -227,6 +255,8 @@ def reviewed_csv(db,sid,row):
 def export_csv(sid:str,version:int|None=None,user:m.User=Depends(get_user),db:Session=Depends(get_db)):
     access(db,sid,user)
     row = config_version(db,sid,version)
+    if is_acquisition(row):
+        return download(acquisition.to_csv(),'synthetic-acquisition.csv','text/csv')
     return download(reviewed_csv(db,sid,row),'reviewed-invoices.csv','text/csv')
 
 
@@ -241,17 +271,34 @@ def handoff(sid:str,version:int|None=None,user:m.User=Depends(get_user),db:Sessi
             ('passport.json',{'version':sandbox.project_version,'passport':passport}),
             ('requirements.json',{'requirements':passport.get('requirements',[]),'metrics':passport.get('metrics',[])}),
             ('config.json',{'version':row.version,'config':row.config}),
-            ('test-results.json',invoice.run_fixture(row.config['fields'])),
+            ('test-results.json',template_checks(row)),
         ):
             package.writestr(name,json.dumps(data,ensure_ascii=False,indent=2))
-        package.write(Path(invoice.__file__),'invoice_template.py')
-        package.writestr('reviewed-invoices.csv',reviewed_csv(db,sid,row))
-        package.writestr('README.md',(
-            '# Пакет передачи AI Pilot\n\n'
-            'Для повторной проверки шаблона запустите python invoice_template.py. '
-            'Отчёт test-results.json сформирован на встроенной синтетической выборке для полей выбранной версии.\n\n'
-            'Поддерживаются только размеченные текстовые накладные. Исходный текст не входит в пакет. '
-            'CSV содержит вручную подтверждённые строки. Показатели выборки не являются производственными KPI. '
-            'OCR, внешние запросы и интеграция с 1С в этом шаблоне отсутствуют.\n'
-        ))
-    return download(archive.getvalue(),'invoice-pilot-handoff.zip','application/zip')
+        if is_acquisition(row):
+            package.write(Path(acquisition.__file__),'acquisition_template.py')
+            package.writestr('synthetic-acquisition.csv',acquisition.to_csv())
+            package.writestr('summary.json',json.dumps(acquisition.report(),ensure_ascii=False,indent=2))
+            package.writestr('README.md',(
+                '# Пакет передачи AI Pilot\n\n'
+                'Данные синтетические и покрывают 14 дней. Они не подтверждают KPI реального бизнеса.\n'
+                'Для повторной проверки запустите python acquisition_template.py.\n'
+                'CSV содержит агрегаты по каналам. summary.json содержит также сводные показатели.\n'
+            ))
+            return_package = 'acquisition-pilot-handoff.zip'
+        else:
+            write_invoice_package(package, db, sid, row)
+            return_package = 'invoice-pilot-handoff.zip'
+    return download(archive.getvalue(),return_package,'application/zip')
+
+
+def write_invoice_package(package, db, sid, row):
+    package.write(Path(invoice.__file__),'invoice_template.py')
+    package.writestr('reviewed-invoices.csv',reviewed_csv(db,sid,row))
+    package.writestr('README.md',(
+        '# Пакет передачи AI Pilot\n\n'
+        'Для повторной проверки шаблона запустите python invoice_template.py. '
+        'Отчёт test-results.json сформирован на встроенной синтетической выборке для полей выбранной версии.\n\n'
+        'Поддерживаются только размеченные текстовые накладные. Исходный текст не входит в пакет. '
+        'CSV содержит вручную подтверждённые строки. Показатели выборки не являются производственными KPI. '
+        'OCR, внешние запросы и интеграция с 1С в этом шаблоне отсутствуют.\n'
+    ))

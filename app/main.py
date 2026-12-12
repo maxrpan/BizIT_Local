@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import delete, select, update, func, or_
+from sqlalchemy import case, delete, select, update, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 from argon2 import PasswordHasher
@@ -831,8 +831,13 @@ def deal_out(deal):
 
 @app.get('/api/deals')
 def deals(u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
-    query = select(m.Deal).where(or_(m.Deal.customer_id==u.id,m.Deal.provider_id==u.id))
-    return [deal_out(deal) for deal in db.scalars(query)]
+    counterparty_id = case((m.Deal.customer_id == u.id,m.Deal.provider_id),else_=m.Deal.customer_id)
+    query = select(m.Deal,m.User.name).outerjoin(m.User,m.User.id == counterparty_id).where(
+        or_(m.Deal.customer_id == u.id,m.Deal.provider_id == u.id)
+    )
+    return [{**deal_out(deal),'counterparty_name':(
+        deal.terms.get('provider_name') if deal.customer_id == u.id else None
+    ) or name} for deal,name in db.execute(query)]
 
 
 def start_deal(db, project, provider, status, terms):

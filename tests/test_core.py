@@ -44,6 +44,9 @@ def test_workflow(monkeypatch):
         d=a.post('/api/deals',json={'project_id':pid,'provider_id':ub['id'],'share_diagnostic':True},headers=H);assert d.status_code==201,d.text
         did=d.json()['id'];assert a.post(f'/api/deals/{did}/accept',headers=H).status_code==404
         assert d.json()['status'] == 'invited'
+        assert a.get('/api/deals').json()[0]['counterparty_name'] == 'Talent Test'
+        assert b.get('/api/deals').json()[0]['counterparty_name'] == ua['name']
+        assert outsider.get('/api/deals').json() == []
         assert 'test' not in str(b.get('/api/deals').json()[0]['terms'])
         assert a.post(f'/api/chats/{cid}/messages',json={'text':'После приглашения'},headers=H).status_code==200
         accepted=b.post(f'/api/deals/{did}/accept',headers=H);assert accepted.status_code==200,accepted.text
@@ -761,6 +764,23 @@ def test_invoice_sandbox_review_export_and_temporary_handoff(monkeypatch, tmp_pa
         assert provider.get(brief).json()['sandbox_url'] is None
         assert provider.get(endpoint+'/csv').status_code == 404
         assert customer.post(grants,json={'provider_id':team['id'],'hours':1},headers=H).status_code == 200
+        acquisition_selection = {**version, 'config':{'template':'acquisition_v1'}}
+        acquisition = customer.post(uri+'/sandbox',json=acquisition_selection,headers=H).json()
+        assert acquisition['id'] == created['id']
+        assert customer.post(uri+'/sandbox',json=acquisition_selection,headers=H).json() == acquisition
+        version_query = acquisition['url'].split('?',1)[1]
+        query = '?'+version_query
+        assert outsider.get(endpoint+query).status_code == 404
+        dashboard = provider.get(endpoint+query).json()
+        assert dashboard['acquisition']['totals'] == {'leads':130,'booked':74,'visits':56,'returning':30}
+        assert 'documents' not in dashboard
+        assert customer.post(endpoint+'/extract',json={**payload,'version':dashboard['version']},headers=H).status_code == 422
+        assert provider.get(endpoint+'/checks'+query).json()['passed'] == 3
+        with ZipFile(io.BytesIO(provider.get(endpoint+'/handoff'+query).content)) as archive:
+            assert json.loads(archive.read('summary.json')) == dashboard['acquisition']
+            assert archive.read('synthetic-acquisition.csv') == provider.get(endpoint+'/csv'+query).content
+            assert 'acquisition_template.py' in archive.namelist()
+        assert customer.get(endpoint+'?version=1').json()['documents']
         now = models.now()
         monkeypatch.setattr(models,'now',lambda:now+timedelta(hours=2))
         assert provider.get(page).status_code == 404

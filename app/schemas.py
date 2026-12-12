@@ -125,14 +125,22 @@ class InvoiceConfig(StructuredEntry):
         return self
 
 
+class AcquisitionConfig(StructuredEntry):
+    template: Literal['acquisition_v1']
+    title: Label='Заявки и каналы привлечения'
+
+
+SandboxConfig = InvoiceConfig | AcquisitionConfig
+
+
 class SandboxCreate(StructuredEntry):
     project_version: int=Field(ge=1,strict=True)
-    config: InvoiceConfig=Field(default_factory=InvoiceConfig)
+    config: SandboxConfig=Field(default_factory=InvoiceConfig)
 
 
 class SandboxRevision(StructuredEntry):
     base_version: int=Field(ge=1,strict=True)
-    config: InvoiceConfig
+    config: SandboxConfig
 
 
 class InvoiceExtract(StructuredEntry):

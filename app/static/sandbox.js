@@ -61,7 +61,11 @@ function submit(form,label,callback) {
 function lookup(version) { return version == null ? '' : '?version='+version; }
 
 async function load(version) {
-    render(await api(lookup(version)));
+    const state = await api(lookup(version));
+    const url = new URL(location.href);
+    url.searchParams.set('version',state.version);
+    history.replaceState(null,'',url);
+    render(state);
 }
 
 function render(state) {
@@ -75,16 +79,60 @@ function render(state) {
     const exports = element('div',{class:'row'},
         element('a',{href:endpoint+'/csv'+lookup(state.version)},'Скачать CSV'),
         element('a',{href:endpoint+'/handoff'+lookup(state.version)},'Скачать пакет передачи ZIP'));
+    const acquisition = state.acquisition;
     root.replaceChildren(
-        section('Текстовые накладные',
-            line('Локальный прототип без оплаты. Используйте синтетические данные в размеченном тексте UTF-8.'),
+        section(acquisition ? 'Демо автосервиса' : 'Текстовые накладные',
+            line(acquisition ? 'Синтетические данные за '+acquisition.days+' дней.' :
+                'Используйте синтетические данные в размеченном тексте UTF-8.'),
             line('Паспорт версии '+state.project_version),
             field('Версия шаблона',picker), exports),
-        state.owner ? extractionForm(state) : line('Временный доступ к проверенным строкам и пакету передачи.'),
-        section('Накладные', ...(state.documents.length ? state.documents.map(doc => documentCard(doc,state)) :
+        acquisition ? acquisitionDashboard(acquisition) :
+            state.owner ? extractionForm(state) : line('Временный доступ к проверенным строкам и пакету передачи.'),
+        acquisition ? null : section('Накладные', ...(state.documents.length ? state.documents.map(doc => documentCard(doc,state)) :
             [line('Записей в этой версии пока нет.')])),
         checksPanel(state), feedbackPanel(state),
-        ...(state.owner ? [configPanel(state),grantPanel(state)] : []));
+        ...(state.owner ? [acquisition ? null : configPanel(state),templatePicker(state),grantPanel(state)] : []));
+}
+
+function acquisitionDashboard(report) {
+    const format = new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1});
+    const rows = report.channels;
+    const totals = report.totals;
+    const metrics = {leads:'Заявки',booked:'Записи',visits:'Визиты',returning:'Повторные визиты'};
+    const selector = element('select',{'aria-label':'Канал привлечения'},
+        element('option',{value:''},'Все каналы'),
+        rows.map((row,index) => element('option',{value:index},row.channel)));
+    const cards = element('div',{class:'acquisition-kpis','aria-live':'polite'});
+    const chart = element('div',{class:'acquisition-chart'});
+    const max = Math.max(...rows.map(row=>row.leads),1);
+    function update() {
+        const selected = selector.value === '' ? null : rows[Number(selector.value)];
+        const summary = selected || totals;
+        const rate = selected ? 100*summary.booked/Math.max(summary.leads,1) : report.booking_rate;
+        const daily = selected ? summary.visits/report.days : report.visits_per_day;
+        const values = {...Object.fromEntries(Object.entries(metrics).map(([key,label])=>[label,summary[key]])),
+            'Конверсия в запись':format.format(rate)+' %','Визитов в день':format.format(daily)};
+        cards.replaceChildren(...Object.entries(values).map(([label,value]) =>
+            element('div',{},element('strong',{},String(value)),element('span',{},label))));
+        chart.replaceChildren(...(selected ? [selected] : rows).map(row =>
+            element('article',{},element('h3',{},row.channel),
+                ...['leads','booked','visits'].map(key => element('div',{class:'acquisition-bar '+key},
+                    element('span',{},metrics[key]),element('progress',{value:row[key],max,'aria-label':row.channel+' · '+metrics[key]}),
+                    element('b',{},String(row[key])))))));
+    }
+    selector.addEventListener('change',update);
+    update();
+    return section('Воронка привлечения',field('Канал',selector),cards,chart);
+}
+
+function templatePicker(state) {
+    if (state.version !== state.versions[0]) return null;
+    const config = state.acquisition ? {template:'text_invoice_v1'} : {template:'acquisition_v1'};
+    const label = state.acquisition ? 'Добавить версию для накладных' : 'Добавить демо по заявкам';
+    return section('Шаблон пилота',button(label,async () => {
+        const next = await api('/versions','POST',{base_version:state.version,config});
+        await load(next.version);
+    }));
 }
 
 function extractionForm(state) {
@@ -200,7 +248,7 @@ function grantPanel(state) {
     const picker = element('select',{},state.recipients.map(item => element('option',{value:item.id},item.name)));
     const hours = element('input',{type:'number',min:'1',max:'168',value:'24',required:''});
     const form = element('form',{class:'manualform'},field('Специалист из проектного чата',picker),field('Часы доступа',hours));
-    return section('Доступ специалистам',line('Доступ включает подтверждённый паспорт в ZIP и проверенные строки.'),
+    return section('Доступ специалистам',line('Доступ включает версии песочницы и пакет передачи с паспортом.'),
         line('Ссылка после выдачи доступа:'),element('a',{href:url,class:'link-text'},url),
         state.recipients.length ? submit(form,'Выдать временный доступ',async () => {
             await api('/grants','POST',{provider_id:picker.value,hours:Number(hours.value)});
@@ -219,7 +267,7 @@ function feedbackPanel(state) {
         }));
 }
 
-load().catch(error => {
+load(new URLSearchParams(location.search).get('version')).catch(error => {
     root.replaceChildren();
     errorBox.textContent = error.message;
 });

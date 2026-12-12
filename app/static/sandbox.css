@@ -11,3 +11,15 @@
 .sandbox .row{align-items:center}
 .sandbox .link-text{word-break:break-all}
 @media(max-width:500px){.sandbox{padding:16px}}
+
+.acquisition-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr)); gap:8px; }
+.acquisition-kpis>div { display:grid; gap:4px; background:var(--canvas); border:1px solid var(--border); border-radius:12px; padding:12px; }
+.acquisition-kpis strong { font-size:1.55rem; line-height:1.15; color:var(--accent); }
+.acquisition-kpis span,.acquisition-bar span { font-size:.84rem; color:var(--muted); }
+.acquisition-chart { display:grid; gap:12px; }
+.acquisition-chart article { display:grid; gap:5px; border-top:1px solid var(--border); padding-block-start:10px; }
+.acquisition-chart h3 { margin:0; font-size:1rem; }
+.acquisition-bar { display:grid; grid-template-columns:minmax(65px,auto) minmax(0,1fr) 2ch; align-items:center; gap:8px; }
+.acquisition-bar progress { width:100%; height:.65rem; accent-color:var(--accent); }
+.acquisition-bar.booked progress { accent-color:#6075b4; }
+.acquisition-bar.visits progress { accent-color:#27806a; }
