@@ -1,5 +1,7 @@
 import asyncio
 import json
+import re
+from functools import lru_cache
 from pathlib import Path
 import httpx
 from app import config
@@ -19,10 +21,37 @@ def require_configuration():
     if not configured():
         raise LLMError('AI не подключён: настройте ключ и разрешение только на синтетические данные.', False)
 
+def offer_choices(prompt_context, previous_replies, text):
+    normalized = text.casefold()
+    if normalized.strip() == '/готово' or prompt_context.get('status') == 'confirmed':
+        return False
+    if re.search(r'\bбез вариант\w*\b', normalized):
+        return False
+    requested = re.search(r'\b(с вариантами|вариант\w* (ответ\w*|выбор\w*))\b', normalized)
+    return bool(requested) or previous_replies % 3 == 0
+
+
+@lru_cache(maxsize=2)
+def response_schema(choices_enabled):
+    schema = AIResponse.model_json_schema()
+    if not choices_enabled:
+        schema['properties'].pop('follow_up',None)
+        schema.get('$defs',{}).pop('FollowUpQuestion',None)
+    return json.dumps(schema,ensure_ascii=False,separators=(',',':'))
+
+
 async def respond(kind, context, history, text):
     require_configuration()
     prompt=(PROMPTS / ('customer.md' if kind=='diagnostic' else 'provider.md')).read_text(encoding='utf-8')
-    schema=json.dumps(AIResponse.model_json_schema(),ensure_ascii=False)
+    context = dict(context)
+    choices_enabled = context.pop('offer_choices',False)
+    schema = response_schema(choices_enabled)
+    if choices_enabled:
+        prompt += (
+            '\nДля вопроса с конечным набором ответов заполни follow_up.question и 2–3 коротких follow_up.options. '
+            'В reply оставь вопрос текстом, без повторного списка, и не добавляй «Свой вариант». '
+            'Для открытого вопроса опусти follow_up.'
+        )
     patch_instruction = (
         '\nВ passport или provider передавай только поля, которые меняются по новой реплике. '
         'Опускай неизменившиеся поля. Передавай null или пустой список только при явном уточнении, '
@@ -32,7 +61,8 @@ async def respond(kind, context, history, text):
         patch_instruction += '\nПаспорт подтверждён. Отвечай на вопросы; для изменения предложи открыть новую редакцию.'
     patch_instruction += (
         '\nПредставляйся как ассистент BizIT. Не называй модели и поставщиков. '
-        'В режиме интервью задай только один уточняющий вопрос, без списка подвопросов.'
+        'В режиме интервью задай только один уточняющий вопрос, если нужно. '
+        'Остальной текст ответа умести в два коротких предложения.'
     )
     if text.strip().casefold() == '/готово':
         subject = 'ТЗ' if kind == 'diagnostic' else 'профиля исполнителя'
@@ -67,7 +97,10 @@ async def respond(kind, context, history, text):
         raw=choice['message']['content'].strip()
         if raw.startswith('```'):
             raw=raw.split('\n',1)[1].rsplit('```',1)[0].strip()
-        answer=AIResponse.model_validate_json(raw)
+        fields = json.loads(raw)
+        if not choices_enabled and isinstance(fields,dict):
+            fields.pop('follow_up',None)
+        answer = AIResponse.model_validate(fields)
         if kind=='diagnostic' and answer.provider is not None: raise ValueError('wrong role')
         if kind=='scoring' and (answer.passport is not None or answer.prototype_config is not None):
             raise ValueError('wrong role')

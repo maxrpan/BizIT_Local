@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -113,6 +114,44 @@ def test_speech_access_inflight_cache_and_hard_deletion(monkeypatch):
             assert db.scalar(select(MessageSpeech).where(MessageSpeech.message_id == reply['id'])) is None
             assert db.get(Project, project_id).chat_id != cid
             assert db.get(Project, project_id).passport['goal'] == 'Учёт'
+
+
+def test_automatic_speech_starts_before_playback_request(monkeypatch):
+    started, resume = Event(), Event()
+    calls = []
+    audio = wave_bytes()
+    monkeypatch.setattr(config, 'POLZA_TTS_MODEL', 'test-model')
+    monkeypatch.setattr(config, 'POLZA_TTS_VOICE', 'test-voice')
+    mock_http(monkeypatch, lambda request: chat_response(reply='Уточните срок.'))
+
+    async def synthesize(text, *, model, voice):
+        calls.append(text)
+        started.set()
+        assert await asyncio.to_thread(resume.wait, 8)
+        return tts.Speech(audio, 'audio/wav', 1)
+
+    monkeypatch.setattr(tts, 'synthesize', synthesize)
+    with TestClient(app) as client, ThreadPoolExecutor() as pool:
+        create(client, 'customer')
+        _, path = chat(client)
+        assert client.post(path+'/messages', headers=H, json={'text':'Опишем задачу'}).is_success
+        assert not calls
+        draft = {'text':'Опишем срок', 'request_id':str(uuid4()), 'automatic_speech':True}
+        try:
+            sent = client.post(path+'/messages', headers=H, json=draft)
+            assert sent.is_success
+            reply = sent.json()['messages'][1]
+            assert started.wait(8)
+            assert client.get(path+'/messages').json()['messages'][-1]['id'] == reply['id']
+            replay = client.post(path+'/messages', headers=H, json=draft)
+            assert replay.json()['messages'][1]['id'] == reply['id']
+            url = f"{path}/messages/{reply['id']}/speech?automatic=true"
+            playback = pool.submit(client.post, url, headers=H)
+        finally:
+            resume.set()
+        assert playback.result(timeout=8).content == audio
+        assert client.post(url, headers=H).content == audio
+        assert calls == ['Уточните срок.']
 
 
 def test_speech_binary_and_brief_outcome(monkeypatch):

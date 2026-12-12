@@ -367,7 +367,11 @@ async function render({showProjectNext = false} = {}) {
     const voice = privateChat ? chatVoice(chatId, mascot) : null;
     const disposeMascot = mascot ? makeMascotInteractive(mascotHost, mascot) : () => {};
     let disposeInputs = () => {};
+    let clearThinking = () => {};
+    let detailsLifetime;
     function dispose() {
+        clearThinking();
+        detailsLifetime?.abort();
         disposeInputs();
         voice?.dispose();
         disposeMascot();
@@ -402,6 +406,7 @@ async function render({showProjectNext = false} = {}) {
     const details = el('div', {class:'chat-details'});
     inner.append(welcome, list, details);
     const seen = new Set();
+    let activeFollowUp;
 
     function bubble(message, fresh) {
         const item = el('article', {class:'bubble '+(message.mine ? 'mine' : 'other')+(fresh ? ' fresh' : '')},
@@ -416,6 +421,14 @@ async function render({showProjectNext = false} = {}) {
             if (seen.has(message.id)) continue;
             seen.add(message.id);
             const item = bubble(message, fresh);
+            if (message.role === 'assistant') {
+                activeFollowUp?.remove();
+                activeFollowUp = null;
+                if (message.follow_up && data.chat.kind !== 'project') {
+                    activeFollowUp = followUpCard(message.follow_up, answer => inputs.addAnswer(answer));
+                    item.append(activeFollowUp);
+                }
+            }
             list.append(item);
             added.push(item);
         }
@@ -427,20 +440,39 @@ async function render({showProjectNext = false} = {}) {
         main.scrollTo({top:main.scrollHeight, behavior:fresh && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant'});
     }
     let pendingBubble = null;
+    let thinking = null;
+    let thinkingTimer;
+    clearThinking = () => {
+        clearTimeout(thinkingTimer);
+        thinking?.remove();
+        thinking = null;
+    };
     function preview(text) {
+        clearThinking();
         pendingBubble = bubble({text, mine:true}, true);
         list.append(pendingBubble);
+        if (privateChat) {
+            const label = el('span',{},'BizAI готовит ответ');
+            thinking = el('div',{class:'thinking',role:'status'},
+                label,el('span',{class:'thinking-dots','aria-hidden':'true'},'•••'));
+            list.append(thinking);
+            thinkingTimer = setTimeout(() => {
+                if (thinking?.isConnected) label.textContent = 'Ответ ещё готовится';
+            },8000);
+        }
         welcome.hidden = true;
-        pendingBubble.scrollIntoView({
+        (thinking || pendingBubble).scrollIntoView({
             block:'nearest', behavior:matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
         });
     }
     function clearPreview() {
+        clearThinking();
         pendingBubble?.remove();
         pendingBubble = null;
         welcome.hidden = !!list.childElementCount;
     }
     async function sent(result) {
+        clearThinking();
         const userMessage = result.messages.find(message => message.mine);
         if (pendingBubble && userMessage && !seen.has(userMessage.id)) {
             seen.add(userMessage.id);
@@ -468,9 +500,18 @@ async function render({showProjectNext = false} = {}) {
         let existing = null;
         if (chat.kind === 'diagnostic') existing = (await api('/projects')).find(project => project.chat_id === chat.id);
         if (!current()) return;
+        detailsLifetime?.abort();
+        detailsLifetime = new AbortController();
         details.replaceChildren();
         const context = chat.context;
-        if (existing) details.append(projectCard(existing, context, details));
+        const editor = chat.kind === 'diagnostic' && me.role === 'customer' && (!existing || existing.status === 'draft')
+            ? editDetails('Дополнить паспорт', existing?.passport || {}, PASSPORT_FIELDS, async value => {
+                await api('/chats/'+chat.id+'/passport?version='+(existing?.version ?? 0), 'PUT', value);
+                await render();
+            })
+            : null;
+        if (existing) details.append(projectCard(existing, context, editor, detailsLifetime.signal));
+        else if (editor) details.append(panel('Задача', editor));
         if (chat.kind === 'scoring' && context.provider) {
             details.append(panel('Черновик профиля', readable(context.provider, PROVIDER_FIELDS),
                 draftSources(context, PROVIDER_FIELDS), completenessCard(chat.profile_completeness),
@@ -478,14 +519,6 @@ async function render({showProjectNext = false} = {}) {
                     me = await api('/me/provider-profile', 'PUT', context.provider);
                     alert('Профиль сохранён как заявленный');
                 }), 'primary')));
-        }
-        if (chat.kind === 'diagnostic' && me.role === 'customer' && (!existing || existing.status === 'draft')) {
-            const editor = editDetails('Заполнить / уточнить задачу вручную', existing?.passport || {}, PASSPORT_FIELDS, async value => {
-                await api('/chats/'+chat.id+'/passport?version='+(existing?.version ?? 0), 'PUT', value);
-                await render();
-            });
-            editor.setAttribute('data-passport-editor','');
-            details.append(editor);
         }
         if (chat.kind === 'scoring' && me.role === 'provider') {
             details.append(editDetails('Заполнить профиль вручную', context.provider || me.profile || {}, PROVIDER_FIELDS, async value => {
@@ -505,8 +538,9 @@ async function render({showProjectNext = false} = {}) {
     workArea.append(el('div', {class:'composer-dock'}, el('div', {class:'dock-layout'}, mascotHost, compose)));
     if (data.chat.kind === 'project') {
         const terms = termsPanel(chatId), pilot = pilotPanel(chatId);
-        details.append(terms.node, pilot.node);
-        const refreshPanels = () => Promise.all([terms.refresh(), pilot.refresh()]);
+        const brief = projectBrief(chatId);
+        details.append(brief.node, terms.node, pilot.node);
+        const refreshPanels = () => Promise.all([brief.refresh(), terms.refresh(), pilot.refresh()]);
         refreshPanels().catch(error => { if (current()) showError(error); });
         poll = setInterval(async () => {
             if (!current()) return;
@@ -663,11 +697,11 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
         const text = textarea.value;
         if (sendPending || processing || recording || !text.trim()) return;
         const saved = chatDrafts.get(chat.id);
-        const draft = {text, request_id:saved?.text === text && saved.request_id || crypto.randomUUID()};
+        const draft = {text, request_id:saved?.text === text && saved.request_id || crypto.randomUUID(),
+            automatic_speech:voice?.unlockIfAutomatic() ?? false};
         chatDrafts.set(chat.id, draft);
         sendPending = true;
         setStatus(chat.kind === 'project' ? 'Отправляем…' : 'Готовим ответ…');
-        voice?.unlockIfAutomatic();
         voice?.setWork('message', true);
         preview(text);
         updateControls();
@@ -905,7 +939,18 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
 
     const tools = chat.kind === 'project' ? null : el('div', {class:'attachment-tools'},
         file, fileInput, mic, cancelVoice, transcribe, photo, photoInput);
-    return {textarea, send, tools, status, retry, review:reviewPanel, dispose, prefill(text) {
+    return {textarea, send, tools, status, retry, review:reviewPanel, dispose, addAnswer(text) {
+        if (sendPending || processing || recording || textarea.readOnly) return false;
+        const draft = [textarea.value.trim(),text].filter(Boolean).join('\n\n');
+        if (draft.length > textarea.maxLength) {
+            setStatus('Сократите черновик, чтобы добавить уточнение.');
+            return false;
+        }
+        textarea.value = draft;
+        textarea.dispatchEvent(new Event('input'));
+        textarea.focus();
+        return true;
+    }, prefill(text) {
         if (!textarea.value.trim() && !textarea.readOnly) {
             textarea.value = text;
             textarea.dispatchEvent(new Event('input'));
@@ -913,6 +958,26 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
         textarea.focus();
         textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     }};
+}
+
+function followUpCard(followUp, addAnswer) {
+    const custom = el('input',{type:'text',required:'',maxlength:'2000'});
+    const customForm = el('form',{class:'manualform'},
+        el('label',{class:'field'},'Ваш ответ',custom),el('button',{type:'submit'},'Добавить ответ'));
+    const other = el('details',{class:'follow-up-custom'},el('summary',{},'Свой вариант'),customForm);
+    const card = el('fieldset',{class:'follow-up'},el('legend',{},followUp.question),
+        ...followUp.options.map(option => btn(option,() => choose(option))),other);
+    customForm.addEventListener('submit',event => {
+        event.preventDefault();
+        if (custom.value.trim()) choose(custom.value.trim());
+    });
+    function choose(answer) {
+        if (!addAnswer('Уточнение: '+followUp.question+'\nОтвет: '+answer)) return;
+        card.disabled = true;
+        other.open = false;
+        card.append(el('small',{role:'status'},'Ответ добавлен в черновик сообщения.'));
+    }
+    return card;
 }
 
 function termsPanel(chatId) {
@@ -1106,7 +1171,47 @@ function xpPanel(history) {
             [txt('Начисления появятся после приёмки пилота.')]));
 }
 
-function projectCard(project, context, inner) {
+function projectBrief(chatId) {
+    const endpoint = '/chats/'+chatId+'/brief';
+    const node = el('section',{class:'panel project-brief'});
+    let previous;
+    async function refresh() {
+        const brief = await api(endpoint);
+        const serialized = JSON.stringify(brief);
+        if (previous === serialized) return;
+        previous = serialized;
+        const passport = el('details',{},el('summary',{},'ТЗ · версия '+brief.version),
+            readable(brief.passport, PASSPORT_FIELDS));
+        const diagnostic = brief.diagnostic?.length ? el('details',{},
+            el('summary',{},'Диагностика заказчика · '+brief.diagnostic.length+' сообщ.'),
+            el('div',{class:'diagnostic-transcript'},...brief.diagnostic.map(message =>
+                el('article',{},el('b',{},message.role === 'user' ? 'Заказчик' : 'BizAI'),el('p',{},message.text))))) : null;
+        const share = brief.diagnostic == null && me.role === 'customer' ? btn('Открыть доступ к диагностике',wrap(async () => {
+            if (!window.confirm(diagnosticConsent)) return;
+            await api(endpoint+'/diagnostic','POST');
+            await refresh();
+        })) : null;
+        const demo = brief.sandbox_url ? el('a',{class:'demo-link',href:brief.sandbox_url,target:'_blank',rel:'noopener'},
+            'Открыть демо в песочнице') : brief.can_create_sandbox ? btn('Подготовить демо накладных',wrap(async () => {
+            const result = await api('/projects/'+brief.project_id+'/sandbox','POST',{project_version:brief.version});
+            await refresh();
+            location.assign(result.url);
+        })) : txt('Демо появится здесь после выдачи доступа заказчиком.');
+        const giveAccess = brief.sandbox_grant ? btn('Открыть доступ к демо',wrap(async () => {
+            if (!window.confirm('Открыть исполнителю доступ к песочнице на 24 часа? Проверьте, что загруженные данные подходят для демонстрации.')) return;
+            const grant = brief.sandbox_grant;
+            await api('/sandboxes/'+grant.id+'/grants','POST',{provider_id:grant.provider_id,hours:24});
+            await refresh();
+        })) : null;
+        node.replaceChildren(el('b',{},'Материалы проекта'),passport,
+            diagnostic || share || txt('Диагностика пока недоступна.'),el('div',{class:'row'},demo,giveAccess));
+    }
+    return {node,refresh};
+}
+
+const diagnosticConsent = 'Поделиться с этим исполнителем текстом диагностики заказчика и ответами BizAI? Переписка сохранится в общем чате. Проверьте, что в тексте нет конфиденциальных данных.';
+
+function projectCard(project, context, editor, signal) {
     const endpoint = '/projects/'+project.id;
     const draft = project.status === 'draft';
     const details = el('details', {}, el('summary', {}, 'Паспорт задачи'),
@@ -1124,14 +1229,7 @@ function projectCard(project, context, inner) {
     const conflict = Object.keys(context.conflicts || {}).length > 0;
     const guidance = draft && (gaps.length || conflict) ? el('div',{},
         gaps.length ? txt('Для подтверждения заполните: '+gaps.join(', ')+'.') : null,
-        conflict ? txt('Уточните противоречия и сохраните паспорт вручную.') : null,
-        btn('Дополнить паспорт',() => {
-            const editor = inner.querySelector('[data-passport-editor]');
-            if (!editor) return;
-            editor.open = true;
-            editor.scrollIntoView({block:'start'});
-            editor.querySelector('summary').focus({preventScroll:true});
-        })) : null;
+        conflict ? txt('Уточните противоречия и сохраните паспорт вручную.') : null) : null;
     const confirm = btn('Подтвердить задачу', async () => {
         confirm.disabled = true;
         confirmationError.hidden = true;
@@ -1155,22 +1253,41 @@ function projectCard(project, context, inner) {
             .map(([value,label]) => el('option',{value},label)));
     const matchResults = el('div');
     matchResults.hidden = true;
+    let updateCards;
+    let loadingDeals = false;
+    const dealPoll = draft ? null : setInterval(async () => {
+        if (!matchResults.isConnected || !updateCards || loadingDeals) return;
+        loadingDeals = true;
+        try {
+            const entries = await api('/deals');
+            if (!signal.aborted) updateCards(entries);
+        } catch { /* The next refresh retries. */ }
+        finally { loadingDeals = false; }
+    }, 4000);
+    if (dealPoll != null) signal.addEventListener('abort',() => clearInterval(dealPoll),{once:true});
     const match = btn('Подобрать исполнителей', wrap(async () => {
         match.disabled = true;
         const selected = priority.value;
         try {
-            const result = await api(endpoint+'/matches','POST',{priority:selected,version:project.version});
-            const view = panel('Результаты подбора',
-                txt('Версия паспорта '+result.project_version+' · формула '+result.formula_version),
-                panel('Подходящие исполнители', ...(result.top.length ? result.top.map(candidate =>
-                    matchCard(candidate, async () => {
-                        await api('/deals','POST',{project_id:project.id, provider_id:candidate.id,
-                            version:result.project_version, priority:selected});
-                        alert('Приглашение отправлено');
-                        await refresh();
-                    })) : [txt('Нет исполнителей, прошедших обязательные условия.')])),
-                result.needs_clarification.length ? panel('Нужно уточнить',
-                    ...result.needs_clarification.map(candidate => matchCard(candidate))) : null,
+            const [result, entries] = await Promise.all([
+                api(endpoint+'/matches','POST',{priority:selected,version:project.version}),api('/deals'),
+            ]);
+            const cards = result.top.map(candidate => matchCard(candidate, () => {
+                if (!window.confirm(diagnosticConsent)) return;
+                return api('/deals','POST',{project_id:project.id, provider_id:candidate.id,
+                    version:result.project_version, priority:selected, share_diagnostic:true});
+            }));
+            updateCards = entries => {
+                const byProvider = new Map(entries.filter(deal => deal.project_id === project.id)
+                    .map(deal => [deal.provider_id,deal]));
+                cards.forEach((card,index) => card.setDeal(byProvider.get(result.top[index].id)));
+            };
+            updateCards(entries);
+            const view = el('section',{class:'match-results'},el('h2',{},'Подходящие исполнители'),
+                cards.length ? el('div',{class:'match-grid'},...cards.map(card=>card.node)) :
+                    txt('Нет исполнителей, прошедших обязательные условия.'),
+                result.needs_clarification.length ? el('details',{},el('summary',{},'Нужно уточнить'),
+                    el('div',{class:'match-grid'},...result.needs_clarification.map(candidate => matchCard(candidate).node))) : null,
                 result.excluded ? txt('Исключено по обязательным условиям: '+result.excluded) : null,
                 result.registry_candidates.length ? panel('Упоминания в региональном реестре',
                     txt('Карточки из источников. Условия работы, доступность и цены неизвестны.'),
@@ -1184,7 +1301,7 @@ function projectCard(project, context, inner) {
     }), 'primary');
     match.setAttribute('data-project-next','');
     return panel('Задача', txt('Версия '+project.version+' · '+(draft ? 'Черновик' : 'Подтверждена')),
-        details, guidance, confirmationError, el('div', {class:'row'}, draft ? confirm : [priority, match, revise], history), historyList,
+        details, guidance, editor, confirmationError, el('div', {class:'row'}, draft ? confirm : [priority, match, revise], history), historyList,
         matchResults,
         draft ? null : publicationControls(project), draft ? null : invoicePilotControls(project,context));
 }
@@ -1314,22 +1431,64 @@ function dealCard(deal) {
 function matchCard(candidate, invite) {
     const criteria = {T:'Компетенции',D:'Отрасль',E:'Проверенные кейсы',R:'Репутация',
         C:'Полнота условий',B:'Цена пилота',A:'Срок завершения'};
-    const explanation = el('details',{},el('summary',{},'Расчёт и условия'),
-        ...Object.entries(candidate.criteria).map(([key,value]) =>
-            txt(criteria[key]+': '+(value == null ? 'нет данных' : Math.round(value)+'/100'))),
+    const explanation = el('details',{},el('summary',{},'Критерии подбора'),
+        ...Object.entries(candidate.criteria).map(([key,value]) => el('div',{class:'match-metric'},
+            el('span',{},criteria[key]),value == null ? el('small',{},'Нет данных') :
+                el('meter',{min:0,max:100,value,'aria-label':criteria[key]},Math.round(value)+'/100'))),
         ...Object.entries(candidate.filters).map(([key,value]) =>
             txt(key+': '+({pass:'соответствует по заявленным данным',unknown:'нужно уточнить',fail:'не соответствует'}[value]))));
     const days = value => value == null ? 'неизвестно' : value+' дн.';
-    const price = value => value == null ? 'неизвестна' : value+' ₽';
-    return panel(candidate.name+' · '+candidate.score+'–'+candidate.score_max+' из 100',
-        txt('Пилот от '+price(candidate.price_min_rub)+' · внедрение от '+price(candidate.implementation_min_rub)),
-        txt('Старт '+days(candidate.available_days)+' · длительность '+days(candidate.delivery_days)),
+    const price = value => value == null ? 'Не указана' : new Intl.NumberFormat('ru-RU').format(value)+' ₽';
+    const actions = el('div',{class:'match-actions','aria-live':'polite'});
+    let activeDeal, busy = false;
+    function renderActions() {
+        const status = activeDeal?.status;
+        const label = {invited:'Приглашение отправлено',applied:'Получен отклик',declined:'Приглашение отклонено',cancelled:'Приглашение отозвано'};
+        if (activeDeal?.chat_id) {
+            actions.replaceChildren(btn('Открыть общий чат',wrap(async () => {
+                await refresh();
+                await openChat(activeDeal.chat_id);
+            }),'primary'));
+            return;
+        }
+        const action = invite && !['invited','applied'].includes(status) ? btn('Пригласить',wrap(async () => {
+            if (busy) return;
+            busy = true;
+            action.disabled = true;
+            try {
+                const deal = await invite();
+                if (deal) setDeal(deal);
+            } finally { busy = false; action.disabled = false; }
+        }),'primary') : null;
+        if (action) action.disabled = busy;
+        actions.replaceChildren(...[
+            label[status] ? el('span',{class:'match-status'},label[status]) : null,
+            action,
+        ].filter(Boolean));
+    }
+    function setDeal(deal) {
+        if (activeDeal?.status === deal?.status && activeDeal?.chat_id === deal?.chat_id) return;
+        activeDeal = deal;
+        renderActions();
+    }
+    const initials = candidate.name.split(/\s+/).slice(0,2).map(word=>word[0]).join('').toUpperCase();
+    const node = el('article',{class:'match-card'},
+        el('div',{class:'match-heading'},el('span',{class:'match-avatar','aria-hidden':'true'},initials),
+            el('h3',{},candidate.name)),
+        el('div',{class:'match-score'},el('span',{},'Соответствие'),el('strong',{},candidate.score+'–'+candidate.score_max+' / 100')),
+        el('div',{class:'match-range','aria-hidden':'true'},
+            el('progress',{max:100,value:candidate.score_max}),el('progress',{max:100,value:candidate.score})),
+        el('dl',{class:'match-facts'},
+            el('div',{},el('dt',{},'Пилот от'),el('dd',{},price(candidate.price_min_rub))),
+            el('div',{},el('dt',{},'Старт через'),el('dd',{},days(candidate.available_days)))),
         candidate.unknown.length ? txt('Уточнить: '+candidate.unknown.join(', ')) : null,
         Object.keys(candidate.evidence_levels || {}).length
             ? txt('Проверено экспертом: '+Object.entries(candidate.evidence_levels).map(([skill,level]) => skill+' · E'+level).join(', ')) : null,
         candidate.pilot_outcomes && (candidate.pilot_outcomes.accepted || candidate.pilot_outcomes.rejected)
             ? txt('Пилоты: принято '+candidate.pilot_outcomes.accepted+', отклонено '+candidate.pilot_outcomes.rejected) : null,
-        explanation, invite ? btn('Пригласить',wrap(invite)) : null);
+        explanation, actions);
+    renderActions();
+    return {node,setDeal};
 }
 
 function registryCard(card) {

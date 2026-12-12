@@ -41,10 +41,23 @@ def test_workflow(monkeypatch):
         assert a.post(f'/api/projects/{pid}/confirm',headers=H).status_code==200
         assert outsider.get(f'/api/projects/{pid}/matches').status_code==404
         results=a.get(f'/api/projects/{pid}/matches').json();assert results[0]['id']==ub['id']
-        d=a.post('/api/deals',json={'project_id':pid,'provider_id':ub['id']},headers=H);assert d.status_code==201,d.text
+        d=a.post('/api/deals',json={'project_id':pid,'provider_id':ub['id'],'share_diagnostic':True},headers=H);assert d.status_code==201,d.text
         did=d.json()['id'];assert a.post(f'/api/deals/{did}/accept',headers=H).status_code==404
+        assert d.json()['status'] == 'invited'
+        assert 'test' not in str(b.get('/api/deals').json()[0]['terms'])
+        assert a.post(f'/api/chats/{cid}/messages',json={'text':'После приглашения'},headers=H).status_code==200
         accepted=b.post(f'/api/deals/{did}/accept',headers=H);assert accepted.status_code==200,accepted.text
         joint=accepted.json()['chat_id'];assert b.post(f'/api/deals/{did}/accept',headers=H).status_code==409
+        brief = f'/api/chats/{joint}/brief'
+        shared = b.get(brief).json()
+        assert shared['diagnostic'] == [
+            {'role':'user','text':'test'}, {'role':'assistant','text':'Черновик готов'},
+        ]
+        assert shared['passport']['kpi'] == ['≤ 1 min']
+        assert a.get(brief).json()['diagnostic'] == shared['diagnostic']
+        assert outsider.get(brief).status_code == 404
+        assert b.post(brief+'/diagnostic',headers=H).status_code == 404
+        assert b.get(f'/api/chats/{cid}/messages').status_code == 404
         assert a.post(f'/api/chats/{joint}/messages',json={'text':'Hello'},headers=H).status_code==200
         assert b.get(f'/api/chats/{joint}/messages').json()['messages'][0]['text']=='Hello'
         assert outsider.get(f'/api/chats/{joint}/messages').status_code==404
@@ -728,8 +741,16 @@ def test_invoice_sandbox_review_export_and_temporary_handoff(monkeypatch, tmp_pa
         invite = customer.post('/api/deals',json={
             'project_id':project['id'],'provider_id':team['id']
         },headers=H).json()
-        assert provider.post(f"/api/deals/{invite['id']}/accept",headers=H).status_code == 200
+        accepted = provider.post(f"/api/deals/{invite['id']}/accept",headers=H)
+        assert accepted.status_code == 200
+        brief = f"/api/chats/{accepted.json()['chat_id']}/brief"
+        assert provider.get(brief).json()['diagnostic'] is None
+        assert provider.get(brief).json()['sandbox_url'] is None
+        assert customer.get(brief).json()['sandbox_grant']['provider_id'] == team['id']
+        assert customer.post(brief+'/diagnostic',headers=H).is_success
+        assert provider.get(brief).json()['diagnostic'] is not None
         assert customer.post(grants,json={'provider_id':team['id'],'hours':24},headers=H).status_code == 200
+        assert provider.get(brief).json()['sandbox_url'] == page
         assert provider.get(page).status_code == 200
         assert provider.get(endpoint+'/handoff').status_code == 200
         assert 'extraction' not in provider.get(endpoint,params={'version':1}).json()['documents'][0]
@@ -737,6 +758,7 @@ def test_invoice_sandbox_review_export_and_temporary_handoff(monkeypatch, tmp_pa
         assert provider.post(endpoint+'/feedback',json={'text':'Уточнить формат даты'},headers=H).status_code == 201
         assert customer.get(endpoint).json()['feedback'][0]['text'] == 'Уточнить формат даты'
         assert customer.delete(grants+'/'+team['id'],headers=H).status_code == 200
+        assert provider.get(brief).json()['sandbox_url'] is None
         assert provider.get(endpoint+'/csv').status_code == 404
         assert customer.post(grants,json={'provider_id':team['id'],'hours':1},headers=H).status_code == 200
         now = models.now()
@@ -928,3 +950,35 @@ def test_private_evidence_review_changes_only_relevant_matching(monkeypatch):
         assert scored['evidence_levels'] == {'csv':4}
         assert item['title'] not in str(scored)
         assert customer.get(ocr_matches).json()[0]['criteria']['E'] is None
+
+
+def test_follow_up_saved_in_history_and_idempotent_reply(monkeypatch):
+    from app.schemas import FollowUpQuestion
+
+    question = {'question':'Когда доступен старт?','options':['Сразу','Через неделю','Через месяц']}
+
+    async def clarify(kind,context,history,text):
+        if text == 'После согласования графика':
+            return AIResponse(reply='Принято'), {}
+        return AIResponse(reply='Уточните срок старта',follow_up=FollowUpQuestion(**question)), {}
+
+    mock_model(monkeypatch,clarify)
+    with TestClient(app) as client, TestClient(app) as outsider:
+        create(outsider,'customer')
+        for role in ('customer','provider'):
+            create(client,role)
+            cid = client.post('/api/chats',headers=H).json()['id']
+            endpoint = f'/api/chats/{cid}/messages'
+            body = {'text':'Расскажу о команде','request_id':str(uuid4())}
+            reply = client.post(endpoint,json=body,headers=H).json()['messages'][-1]
+            assert reply['follow_up'] == question
+            assert client.post(endpoint,json=body,headers=H).json()['messages'][-1] == reply
+            assert client.get(endpoint).json()['messages'][-1] == reply
+            assert outsider.get(endpoint).status_code == 404
+            normal = client.post(endpoint,json={'text':'Расскажите подробнее'},headers=H).json()
+            assert 'follow_up' not in normal['messages'][-1]
+            requested = client.post(endpoint,json={'text':'Нужен вопрос с вариантами'},headers=H).json()
+            assert requested['messages'][-1]['follow_up'] == question
+            custom = client.post(endpoint,json={'text':'После согласования графика'},headers=H).json()
+            assert custom['messages'][0]['text'] == 'После согласования графика'
+            assert 'follow_up' not in custom['messages'][-1]

@@ -16,6 +16,7 @@ class BusinessProfile(BaseModel):
 class TextIn(BaseModel):
     text: str=Field(min_length=1,max_length=12000)
     request_id: UUID4 | None = None
+    automatic_speech: bool = False
 
 Label = Annotated[str, Field(min_length=1, max_length=160)]
 Description = Annotated[str, Field(min_length=1, max_length=1000)]
@@ -154,6 +155,17 @@ class SandboxFeedback(StructuredEntry):
     text: Description
 
 
+class FollowUpQuestion(StructuredEntry):
+    question: Label
+    options: list[Label]=Field(min_length=2,max_length=5)
+
+    @model_validator(mode='after')
+    def distinct_options(self):
+        if len({option.casefold() for option in self.options}) != len(self.options):
+            raise ValueError('Варианты ответа должны различаться')
+        return self
+
+
 class AIResponse(BaseModel):
     model_config=ConfigDict(extra='forbid')
     reply: str=Field(min_length=1,max_length=12000)
@@ -161,11 +173,13 @@ class AIResponse(BaseModel):
     passport: Passport|None=None
     provider: ProviderProfile|None=None
     prototype_config: InvoiceConfig|None=None
+    follow_up: FollowUpQuestion|None=None
 class Invite(BaseModel):
     project_id:str
     provider_id:str
     version: int|None=Field(default=None,ge=1)
     priority: Literal['balanced','price','experience','speed']='balanced'
+    share_diagnostic: bool = False
 
 
 class MatchRequest(BaseModel):

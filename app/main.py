@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from secrets import token_urlsafe
@@ -26,6 +26,8 @@ from app.services.auth import COOKIE, digest, get_user
 from app.sandbox import router as sandbox_router
 from app import evidence
 
+speech_prefetches: dict[str, asyncio.Task] = {}
+
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine) # starter only; replace with Alembic before production
@@ -36,6 +38,10 @@ async def lifespan(app):
     try:
         yield
     finally:
+        pending_speech = list(speech_prefetches.values())
+        for task in pending_speech:
+            task.cancel()
+        await asyncio.gather(*pending_speech, return_exceptions=True)
         if worker:
             worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -152,7 +158,7 @@ def member(db,u,cid):
     return c
 def chat_out(c):
     data = {'id':c.id,'title':c.title,'kind':c.kind,
-            'context':{key: value for key, value in c.context.items() if key != 'conversation'}}
+            'context':{key: value for key, value in c.context.items() if key not in ('conversation','shared_diagnostic')}}
     if c.kind == 'scoring':
         data['profile_completeness'] = assessment.provider_completeness(c.context.get('provider', {}))
     return data
@@ -249,12 +255,14 @@ def delete_chat(cid: str, u: m.User = Depends(get_user), db: DBSession = Depends
 @app.get('/api/chats/{cid}/messages')
 def messages(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     c=member(db,u,cid)
-    msgs=db.scalars(select(m.Message).where(m.Message.chat_id==cid).order_by(m.Message.created_at,m.Message.id)).all()
-    return {'chat':chat_out(c),'messages':[message_out(x, u.id) for x in msgs]}
+    rows = db.execute(select(m.Message,m.MessageFollowUp).outerjoin(m.MessageFollowUp)
+                      .where(m.Message.chat_id==cid).order_by(m.Message.created_at,m.Message.id))
+    return {'chat':chat_out(c),'messages':[message_out(message,u.id,follow_up) for message,follow_up in rows]}
 
 
-def message_out(message, user_id):
+def message_out(message, user_id, follow_up=None):
     return {'id': message.id, 'role': message.role, 'text': message.text,
+            **({'follow_up':follow_up.content} if follow_up else {}),
             'mine': message.author_id == user_id, 'created_at': message.created_at.isoformat() + 'Z'}
 
 
@@ -427,15 +435,42 @@ def audio_response(audio, mime, model):
 @app.post('/api/chats/{cid}/messages/{mid}/speech', response_class=Response)
 async def speak_message(cid: str, mid: str, automatic: bool = False,
                         u: m.User = Depends(get_user), db: DBSession = Depends(get_db)):
+    return await message_speech(cid, mid, automatic, u, db, join_prefetch=True)
+
+
+async def prefetch_speech(cid: str, mid: str, user_id: str):
+    try:
+        with SessionLocal() as db:
+            user = db.get(m.User, user_id)
+            if not user:
+                raise HTTPException(404, 'Ответ не найден')
+            return await message_speech(cid, mid, True, user, db)
+    except HTTPException as error:
+        return JSONResponse({'detail': error.detail}, status_code=error.status_code, headers=error.headers)
+    except Exception:
+        logging.getLogger(__name__).exception('Automatic speech generation failed')
+        return JSONResponse({'detail': 'Озвучка временно недоступна.'}, status_code=502)
+    finally:
+        speech_prefetches.pop(mid, None)
+
+
+async def message_speech(cid, mid, automatic, u, db, *, join_prefetch=False):
     chat = member(db, u, cid)
     if chat.kind == 'project':
         raise HTTPException(404, 'Ответ не найден')
-    lock_member(db, u, cid)
     message = db.get(m.Message, mid)
     if not message or message.chat_id != cid or message.role != 'assistant':
         raise HTTPException(404, 'Ответ не найден')
     if not speech_enabled():
         raise HTTPException(503, 'Озвучка недоступна.')
+    pending = speech_prefetches.get(mid) if automatic and join_prefetch else None
+    if pending:
+        db.rollback()
+        return await asyncio.shield(pending)
+    lock_member(db, u, cid)
+    message = db.get(m.Message, mid, populate_existing=True)
+    if not message or message.chat_id != cid or message.role != 'assistant':
+        raise HTTPException(404, 'Ответ не найден')
     model, voice = config.POLZA_TTS_MODEL, config.POLZA_TTS_VOICE
     text = tts.prepare(message.text, automatic)
     if not text:
@@ -485,7 +520,8 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         if record.user_message_id:
             identifiers = [record.user_message_id, record.reply_id]
             return {'ok': True, 'messages': [
-                message_out(db.get(m.Message, mid), u.id) for mid in identifiers if mid
+                message_out(db.get(m.Message, mid), u.id, db.get(m.MessageFollowUp, mid))
+                for mid in identifiers if mid
             ]}
         if record.attempt_id and record.updated_at > m.now() - timedelta(seconds=llm.TIMEOUT + 15):
             return busy_request()
@@ -513,6 +549,10 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     prompt_context = context.build_context(c.kind, c.context, project)
     memory = c.context.get('conversation', {})
     model_context = dict(prompt_context)
+    reply_count = db.scalar(select(func.count()).select_from(m.Message).where(
+        m.Message.chat_id == cid,m.Message.role == 'assistant',
+    ))
+    model_context['offer_choices'] = llm.offer_choices(prompt_context,reply_count,body.text)
     if memory.get('summary'):
         model_context['conversation_summary'] = memory['summary']
     pending = []
@@ -574,6 +614,11 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
         record.user_message_id, record.reply_id = user_message.id, reply.id
         record.attempt_id = None
     db.add_all([user_message, reply])
+    follow_up = None
+    if answer.follow_up and model_context['offer_choices']:
+        db.flush()
+        follow_up = m.MessageFollowUp(message_id=reply.id,content=answer.follow_up.model_dump())
+        db.add(follow_up)
     if answer.passport is not None and prompt_context['status'] != 'confirmed':
         c.context = context.merge_draft(prompt_context, 'passport', answer.passport)
         passport = c.context['passport']
@@ -596,8 +641,10 @@ async def send(cid:str,body:s.TextIn,u:m.User=Depends(get_user),db:DBSession=Dep
     if memory:
         c.context = {**c.context, 'conversation': memory}
     db.commit()
+    if body.automatic_speech and speech_enabled():
+        speech_prefetches[reply.id] = asyncio.create_task(prefetch_speech(cid, reply.id, u.id))
     return {'ok': True, 'context': chat_out(c)['context'],
-            'messages': [message_out(user_message, u.id), message_out(reply, u.id)]}
+            'messages': [message_out(user_message, u.id), message_out(reply, u.id, follow_up)]}
 @app.put('/api/me/provider-profile')
 def provider_profile(body:s.ProviderProfile,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     if u.role!='provider': raise HTTPException(403,'Выберите роль исполнителя')
@@ -822,7 +869,10 @@ def invite(body:s.Invite,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)
         raise HTTPException(409,'Приглашение недоступно')
     ensure_provider_fit(p,target,body.priority)
     summary = {key:p.passport.get(key) for key in ('industry','goal','skills','budget_rub','deadline_days')}
-    return start_deal(db,p,target,'invited',{'passport':summary})
+    return start_deal(db,p,target,'invited',{
+        'passport':summary,'provider_name':target.profile.get('company') or target.name,
+        'diagnostic_cutoff':m.now().isoformat() if body.share_diagnostic else None,
+    })
 
 
 @app.post('/api/opportunities/{pid}/apply',status_code=201)
@@ -862,6 +912,19 @@ def check_consent(deal, body):
         raise HTTPException(409,'Приглашение или отклик обновились. Обновите профиль.')
 
 
+def diagnostic_snapshot(db, project, cutoff=None):
+    source = db.get(m.Chat, project.chat_id)
+    if not source or source.kind != 'diagnostic' or source.owner_id != project.owner_id:
+        return []
+    query = select(m.Message).where(
+        m.Message.chat_id == source.id, m.Message.role.in_(('user','assistant')),
+    )
+    if cutoff is not None:
+        query = query.where(m.Message.created_at <= cutoff)
+    messages = db.scalars(query.order_by(m.Message.created_at,m.Message.id))
+    return [{'role':message.role,'text':message.text} for message in messages]
+
+
 @app.post('/api/deals/{did}/accept')
 def accept(did:str,body:s.DealConsent|None=None,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
     deal = locked_deal(db,u,did)
@@ -872,7 +935,12 @@ def accept(did:str,body:s.DealConsent|None=None,u:m.User=Depends(get_user),db:DB
         raise HTTPException(404,'Приглашение или отклик не найден')
     check_consent(deal,body)
     title = deal.terms.get('publication', {}).get('title') or 'Проектный чат'
-    chat = m.Chat(owner_id=deal.customer_id,kind='project',title=title,context={})
+    project = db.get(m.Project,deal.project_id)
+    shared = {}
+    cutoff = deal.terms.get('diagnostic_cutoff')
+    if deal.status == 'invited' and cutoff:
+        shared['shared_diagnostic'] = diagnostic_snapshot(db,project,datetime.fromisoformat(cutoff))
+    chat = m.Chat(owner_id=deal.customer_id,kind='project',title=title,context=shared)
     db.add(chat)
     db.flush()
     db.add_all([m.ChatMember(chat_id=chat.id,user_id=user_id) for user_id in (deal.customer_id,deal.provider_id)])
@@ -910,6 +978,41 @@ def chat_deal(db, user, cid, *, write=False):
     if not deal or user.id not in (deal.customer_id,deal.provider_id):
         raise HTTPException(404,'Условия сделки не найдены')
     return deal
+
+
+@app.get('/api/chats/{cid}/brief')
+def project_brief(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid)
+    version = deal.terms['version']
+    snapshot = db.get(m.ProjectVersion,(deal.project_id,version))
+    chat = db.get(m.Chat,cid)
+    sandbox = db.scalar(select(m.Sandbox).where(
+        m.Sandbox.project_id == deal.project_id, m.Sandbox.project_version == version,
+    ))
+    owner = u.id == deal.customer_id
+    grant = db.get(m.SandboxGrant,(sandbox.id,deal.provider_id)) if sandbox else None
+    has_grant = bool(grant and grant.expires_at > m.now())
+    return {
+        'project_id':deal.project_id,'version':version,
+        'passport':snapshot.passport if snapshot else deal.terms.get('passport') or deal.terms.get('publication', {}),
+        'diagnostic':chat.context.get('shared_diagnostic'),
+        'sandbox_url':'/sandbox/'+sandbox.id if sandbox and (owner or has_grant) else None,
+        'sandbox_grant':{'id':sandbox.id,'provider_id':deal.provider_id} if sandbox and owner and not has_grant else None,
+        'can_create_sandbox':owner and not sandbox,
+    }
+
+
+@app.post('/api/chats/{cid}/brief/diagnostic')
+def share_diagnostic(cid:str,u:m.User=Depends(get_user),db:DBSession=Depends(get_db)):
+    deal = chat_deal(db,u,cid,write=True)
+    if u.id != deal.customer_id or u.role != 'customer':
+        raise HTTPException(404,'Чат не найден')
+    chat = db.get(m.Chat,cid,populate_existing=True)
+    if 'shared_diagnostic' not in chat.context:
+        project = db.get(m.Project,deal.project_id)
+        chat.context = {**chat.context,'shared_diagnostic':diagnostic_snapshot(db,project)}
+        db.commit()
+    return {'ok':True}
 
 
 def deal_versions(db, deal):

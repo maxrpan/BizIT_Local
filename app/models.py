@@ -47,6 +47,12 @@ class Message(Base):
     role: Mapped[str]=mapped_column(String(16))
     text: Mapped[str]=mapped_column(Text)
     created_at: Mapped[datetime]=mapped_column(DateTime,default=now)
+class MessageFollowUp(Base):
+    __tablename__ = 'message_follow_ups'
+    message_id: Mapped[str] = mapped_column(ForeignKey('messages.id',ondelete='CASCADE'),primary_key=True)
+    content: Mapped[dict] = mapped_column(JSON)
+
+
 class ChatSend(Base):
     __tablename__ = 'chat_sends'
     chat_id: Mapped[str] = mapped_column(ForeignKey('chats.id', ondelete='CASCADE'), primary_key=True)

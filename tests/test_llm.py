@@ -79,3 +79,16 @@ def test_polza_rejects_bad_response(monkeypatch, content):
     monkeypatch.setattr(llm.httpx,'AsyncClient',lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
     with pytest.raises(llm.LLMError):
         asyncio.run(llm.respond('diagnostic', {}, [], 'Синтетический запрос'))
+
+
+def test_follow_up_policy_and_schema_size():
+    assert [llm.offer_choices({},index,'Синтетический запрос') for index in range(7)] == [
+        True,False,False,True,False,False,True,
+    ]
+    assert llm.offer_choices({},1,'Предложи варианты ответа')
+    assert not llm.offer_choices({},0,'Спроси без вариантов')
+    assert not llm.offer_choices({},0,'/готово')
+    assert not llm.offer_choices({'status':'confirmed'},0,'Вопрос с вариантами')
+    short, full = (llm.response_schema(enabled) for enabled in (False,True))
+    assert 'follow_up' not in json.loads(short)['properties']
+    assert len(short) < len(full)

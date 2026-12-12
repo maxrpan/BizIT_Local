@@ -217,7 +217,11 @@ function chatVoice(chatId, mascot) {
             updateControls();
             pose();
         },
-        unlockIfAutomatic() { if (automatic && health?.speech_enabled) unlockSpeech(); },
+        unlockIfAutomatic() {
+            if (!automatic || !health?.speech_enabled) return false;
+            unlockSpeech();
+            return true;
+        },
         remember(id) { lastReply = id; },
         reply(id) {
             lastReply = id;
