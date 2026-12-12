@@ -26,7 +26,7 @@ log = logging.getLogger('uvicorn.error')
 WELCOME = 'Привет! Я BizAI, ассистент BizIT. Помогу описать задачу, уточнить детали и собрать черновик ТЗ.'
 COMMANDS = {
     'start': 'Начать работу', 'chats': 'Мои чаты', 'new': 'Новый чат',
-    'ready': 'Подготовить черновик', 'help': 'Как пользоваться', 'unlink': 'Отключить Telegram',
+    'history': 'История текущего диалога', 'ready': 'Подготовить черновик', 'help': 'Как пользоваться', 'unlink': 'Отключить Telegram',
 }
 
 
@@ -174,7 +174,10 @@ class Bot:
             except TelegramError:
                 pass
 
-        menu = [[{'text':'Мои чаты','callback_data':'/chats'}, {'text':'Новый чат','callback_data':'/new'}]]
+        menu = [
+            [{'text':'Мои чаты','callback_data':'/chats'}, {'text':'Новый чат','callback_data':'/new'}],
+            [{'text':'История','callback_data':'/history'}],
+        ]
         message_id = UUID(hex=digest(f'telegram:{self.bot_id}:{update_id}')[:32], version=4)
         with SessionLocal() as db:
             link = db.get(m.TelegramLink, (self.bot_id, sender))
@@ -186,7 +189,7 @@ class Bot:
                     if self.web_url.startswith('https://'):
                         await self.say(to, WELCOME + '\n\n' + login_tip, [[{'text':'Войти в BizIT', 'url':url}]])
                     else:
-                        await self.say(to, WELCOME + '\n\nОткройте ссылку на Mac с запущенным BizIT. '
+                        await self.say(to, WELCOME + '\n\nОткройте ссылку в браузере. '
                                        'Если Telegram не открывает локальный адрес, скопируйте его в браузер. '
                                        + login_tip + '\n' + url)
                     return
@@ -234,6 +237,28 @@ class Bot:
                     await self.say(to, f'Открыт «{chat.title}». Напишите сообщение.', [
                         [{'text':'Подготовить черновик','callback_data':'/ready'}], *menu])
                     return
+                if command == '/history' or (callback and re.fullmatch(r'hist:[0-9]{1,6}', command)):
+                    if not link.active_chat_id:
+                        await self.say(to, 'Сначала выберите диалог.', menu)
+                        return
+                    chat = member(db, user, link.active_chat_id)
+                    if chat.kind == 'project':
+                        raise HTTPException(404, 'Диалог недоступен.')
+                    page = int(command[5:]) if command.startswith('hist:') else 0
+                    rows = db.scalars(select(m.Message).where(m.Message.chat_id == chat.id)
+                        .order_by(m.Message.created_at.desc(), m.Message.id.desc()).offset(page * 6).limit(7)).all()
+                    nav = []
+                    if page:
+                        nav.append({'text':'Новее →', 'callback_data':f'hist:{page-1}'})
+                    if len(rows) > 6 and page < 999999:
+                        nav.insert(0, {'text':'← Раньше', 'callback_data':f'hist:{page+1}'})
+                    excerpts = []
+                    for row in reversed(rows[:6]):
+                        label = 'BizAI' if row.role == 'assistant' else 'Вы'
+                        excerpts.append(f'{label}: {row.text}')
+                    await self.say(to, 'История · '+chat.title+'\n\n'+('\n\n'.join(excerpts) or 'Здесь пока нет сообщений.'),
+                                   ([nav] if nav else []) + menu)
+                    return
                 if not value:
                     await self.say(to, 'В Telegram пока доступен текст. PDF, фото и голос можно отправить через сайт.')
                     return
@@ -246,11 +271,21 @@ class Bot:
                 chat = member(db, user, link.active_chat_id)
                 if chat.kind == 'project':
                     raise HTTPException(404, 'Диалог недоступен.')
-                result = await send(chat.id, TextIn(text='/готово' if command == '/ready' else value, request_id=message_id), user, db)
-                if isinstance(result, Response):
-                    detail = json.loads(result.body).get('detail')
-                    await self.say(to, detail or 'Ассистент временно недоступен.')
-                    return
+                payload = TextIn(text='/готово' if command == '/ready' else value, request_id=message_id)
+                chat_id, user_id = chat.id, user.id
+                for attempt, delay in enumerate((1, 2, 0)):
+                    binding = db.get(m.TelegramLink, (self.bot_id, sender), populate_existing=True)
+                    if not binding or binding.user_id != user_id:
+                        return
+                    result = await send(chat_id, payload, user, db)
+                    if not isinstance(result, Response):
+                        break
+                    failure = json.loads(result.body)
+                    db.rollback()
+                    if not failure.get('retryable') or attempt == 2:
+                        await self.say(to, failure.get('detail') or 'Ассистент временно недоступен.', menu)
+                        return
+                    await asyncio.sleep(max(delay, min(5, failure.get('retry_after', 0))))
                 # A web user can revoke access while an answer is being generated.
                 if db.get(m.TelegramLink, (self.bot_id, sender), populate_existing=True):
                     for message in result['messages']:

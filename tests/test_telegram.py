@@ -24,6 +24,9 @@ def test_private_bot_pairing_and_shared_dialog(monkeypatch):
         await asyncio.Event().wait()
 
     async def respond(kind, context, history, text):
+        if text == 'Синтетическая задача' and not turns:
+            turns.append(('transient', text))
+            raise llm.LLMError('Временный сбой')
         turns.append((kind, text))
         return AIResponse(reply='Ответ для Telegram и сайта'), {}
 
@@ -84,12 +87,15 @@ def test_private_bot_pairing_and_shared_dialog(monkeypatch):
         receive(8, 'Синтетическая задача')
         receive(8, 'Синтетическая задача')
         receive(9, '/ready')
-        assert turns == [('diagnostic','Синтетическая задача'), ('diagnostic','/готово')]
+        assert turns == [('transient','Синтетическая задача'), ('diagnostic','Синтетическая задача'), ('diagnostic','/готово')]
         messages = website.get(f"/api/chats/{owned[0]['id']}/messages").json()['messages']
+        receive(12, '/history')
+        assert 'Синтетическая задача' in outbound[-1][1]['text']
+        assert 'Ответ для Telegram и сайта' in outbound[-1][1]['text']
         assert len(messages) == 4 and messages[-1]['text'] == 'Ответ для Telegram и сайта'
 
         assert website.delete('/api/telegram/link',headers=H).status_code == 204
         receive(10, 'Ответ после отключения')
-        assert len(turns) == 2
+        assert len(turns) == 3
         with SessionLocal() as db:
             assert db.scalar(select(m.TelegramLink).where(m.TelegramLink.user_id == owner['id'])) is None
