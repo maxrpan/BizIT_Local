@@ -179,10 +179,16 @@ class Bot:
         with SessionLocal() as db:
             link = db.get(m.TelegramLink, (self.bot_id, sender))
             try:
-                if command == '/start' and not link:
+                if command in ('/start', '/connect') and not link:
                     ticket = new_ticket(db, self.bot_id, sender)
                     url = f'{self.web_url}/#telegram={ticket}'
-                    await self.say(to, WELCOME + '\n\nОткройте ссылку на Mac с запущенным BizIT и войдите в свой аккаунт.\n' + url)
+                    login_tip = 'Войдите на сайте, затем отправьте выданную команду /link в этот чат.'
+                    if self.web_url.startswith('https://'):
+                        await self.say(to, WELCOME + '\n\n' + login_tip, [[{'text':'Войти в BizIT', 'url':url}]])
+                    else:
+                        await self.say(to, WELCOME + '\n\nОткройте ссылку на Mac с запущенным BizIT. '
+                                       'Если Telegram не открывает локальный адрес, скопируйте его в браузер. '
+                                       + login_tip + '\n' + url)
                     return
                 if command == '/link' and not link:
                     complete_pairing(db, self.bot_id, sender, arg.strip())

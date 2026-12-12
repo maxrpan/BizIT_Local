@@ -9,14 +9,13 @@ from io import BytesIO
 
 import httpx
 from PIL import Image, ImageOps
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
 
 from app import config
+from app.services import chat_files
 from app.services.llm import LLMError
+from app.services.pdf_text import CHAT_PDF_LIMIT
 
-LIMITS = {'pdf': 10 * 1024**2, 'voice': 5 * 1024**2, 'photo': 8 * 1024**2}
-TEXT_LIMIT = 12_000
+LIMITS = {'pdf': CHAT_PDF_LIMIT, 'voice': 5 * 1024**2, 'photo': 8 * 1024**2}
 AUDIO_TYPES = {
     'audio/webm': 'audio/webm',
     'video/webm': 'audio/webm',
@@ -64,32 +63,7 @@ def retry_delay(value):
 
 
 def read_pdf(data):
-    if not data.startswith(b'%PDF-'):
-        raise ValueError('Выберите PDF-файл.')
-    try:
-        reader = PdfReader(BytesIO(data))
-        if reader.is_encrypted:
-            raise ValueError('PDF защищён паролем. Нужна незашифрованная копия.')
-        if len(reader.pages) > 20:
-            raise ValueError('Выберите PDF до 20 страниц.')
-        blocks, empty = [], []
-        size = 0
-        for number, page in enumerate(reader.pages, 1):
-            text = (page.extract_text() or '').strip()
-            if not text:
-                empty.append(str(number))
-                continue
-            block = f'[Страница {number}]\n{text}'
-            size += len(block) + (2 if blocks else 0)
-            if size > TEXT_LIMIT:
-                raise ValueError('Больше 12 000 символов. Выберите нужные страницы.')
-            blocks.append(block)
-    except (PdfReadError, NotImplementedError, OSError, RecursionError):
-        raise ValueError('Не удалось прочитать PDF.') from None
-    if not blocks:
-        raise ValueError('В PDF не найден текст. Для скана загрузите страницу как фото.')
-    note = 'Страницы без текста: ' + ', '.join(empty) + '.' if empty else ''
-    return {'text': '\n\n'.join(blocks), 'note': note}
+    return chat_files.read_pdf(data, labeled=True)
 
 
 def normalize_photo(data):

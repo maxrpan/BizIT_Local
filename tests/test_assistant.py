@@ -126,9 +126,9 @@ def test_attachment_extraction_access_and_retry(monkeypatch):
         assert client.post(path+'pdf', content=b'invalid', headers=pdf_headers).status_code == 422
         assert 'Synthetic invoice' in client.post(path+'pdf', content=pdf, headers=pdf_headers).json()['text']
         assert client.post(path+'voice', content=audio, headers={
-            **H, 'Content-Type':'audio/webm',
+            **H, 'Content-Type':'audio/webm', 'X-BizIT-Media-Consent':'synthetic',
         }).json()['text'] == 'Тестовая запись'
-        photo_headers = {**H, 'Content-Type':'image/png'}
+        photo_headers = {**H, 'Content-Type':'image/png', 'X-BizIT-Media-Consent':'synthetic'}
         first = client.post(path+'photo', content=png.getvalue(), headers=photo_headers)
         assert first.status_code == 503
         assert first.json()['retryable'] is True and first.json()['retry_after'] == 2
@@ -201,7 +201,7 @@ def test_voice_errors_distinguish_temporary_failure_and_silence(monkeypatch):
         create(client, 'customer')
         chat = client.post('/api/chats', headers=H).json()
         path = f"/api/chats/{chat['id']}"
-        headers = {**H, 'Content-Type': 'audio/x-wav'}
+        headers = {**H, 'Content-Type': 'audio/x-wav', 'X-BizIT-Media-Consent':'synthetic'}
         first = client.post(path+'/attachments/voice', content=b'synthetic audio', headers=headers)
         assert first.status_code == 503 and first.json()['retryable'] is True
         second = client.post(path+'/attachments/voice', content=b'synthetic audio', headers=headers)

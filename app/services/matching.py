@@ -1,6 +1,6 @@
 import unicodedata
 
-FORMULA_VERSION = 'bizit-1'
+FORMULA_VERSION = 'bizit-2'
 WEIGHTS = {
     'balanced':   dict(T=25,D=20,E=15,R=15,C=10,B=10,A=5),
     'price':      dict(T=20,D=15,E=10,R=10,C=10,B=30,A=5),
@@ -83,11 +83,19 @@ def assess(passport, provider, priority):
     tech_total = len(optional) + len(required)
     tech_low = 100 * (sum(item == 'pass' for item in optional) + len(required & skills)) / max(tech_total, 1)
     tech_high = tech_low + 100 * (tech_total-tech_known) / max(tech_total, 1)
-    criteria = {'T':tech_low,'D':domain,'E':None,'R':None,'C':completeness,'B':price_fit,'A':speed_fit}
+    evidence = provider.get('verified_skill_evidence',{})
+    relevant = {name:evidence[name] for name in sorted(required & evidence.keys())}
+    evidence_score = sum(relevant.values())*25/len(required) if relevant else None
+    evidence_high = (sum(relevant.values())*25+100*(len(required)-len(relevant)))/max(len(required),1)
+    outcomes = provider.get('reviewed_pilot_outcomes',{})
+    accepted, rejected = outcomes.get('accepted',0), outcomes.get('rejected',0)
+    reputation = 100*(accepted+1)/(accepted+rejected+2) if accepted+rejected else None
+    criteria = {'T':tech_low,'D':domain,'E':evidence_score,'R':reputation,'C':completeness,'B':price_fit,'A':speed_fit}
     weights = WEIGHTS[priority]
     low = sum(weights[key] * (value or 0) for key,value in criteria.items()) / 100
-    high = sum(weights[key] * (100 if value is None else tech_high if key == 'T' else value)
-               for key,value in criteria.items()) / 100
+    upper = {**criteria,'T':tech_high,'E':evidence_high if relevant else None}
+    high = sum(weights[key] * (100 if value is None else value)
+               for key,value in upper.items()) / 100
     unknown = [name for name, state in filters.items() if state == 'unknown']
     failed = [name for name, state in filters.items() if state == 'fail']
     return {
@@ -97,7 +105,9 @@ def assess(passport, provider, priority):
         'kind':provider.get('kind'), 'free_poc':provider.get('free_poc',False),
         'score':round(low,1), 'score_max':round(high,1), 'criteria':criteria,
         'competency_score_max':round(tech_high,1),
-        'filters':filters, 'unknown':unknown, 'failed':failed, 'verification':'self_reported',
+        'filters':filters, 'unknown':unknown, 'failed':failed,
+        'verification':'reviewed_evidence' if relevant else 'self_reported',
+        'evidence_levels':relevant,'pilot_outcomes':{'accepted':accepted,'rejected':rejected},
     }
 
 

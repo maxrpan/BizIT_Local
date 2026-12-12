@@ -536,7 +536,7 @@ PROVIDER_FIELDS.push(['delivery_days','Длительность работ, дн
     ['offerings','Решения и интеграции',{fields:OFFERING_FIELDS,max:20}],
     ['evidence_claims','Заявленные доказательства',{fields:EVIDENCE_FIELDS,max:20}],
     ['declared_controls','Меры безопасности и эксплуатации (по одной на строку)','list']);
-const labels={synthetic:'Синтетические данные',deidentified:'Обезличенные данные',
+const labels={verified:'Подтвердить доказательство',rejected:'Отклонить доказательство',synthetic:'Синтетические данные',deidentified:'Обезличенные данные',
     measured:'Фактическое измерение',simulated:'Симуляция',accept:'Принять',changes:'Вернуть на доработку',reject:'Отклонить',functional:'Функции',integration:'Интеграция',security:'Безопасность',operational:'Эксплуатация',
     must:'Обязательно',should:'Желательно',could:'Опционально',lte:'Не более',gte:'Не менее',eq:'Равно',
     prototype:'Прототип',pilot:'Пилот',production:'В эксплуатации',portfolio:'Портфолио',repository:'Репозиторий',
@@ -567,11 +567,13 @@ function waitForRetry(seconds, signal) {
 
 async function extractText(chatId, kind, file, mime, signal) {
     const url = '/api/chats/'+chatId+'/attachments/'+kind;
+    const headers = {'Content-Type':mime, 'X-BizIT-Request':'1'};
+    if (kind !== 'pdf') headers['X-BizIT-Media-Consent'] = 'synthetic';
     for (let attempt = 0; ; attempt++) {
         let delay = 0;
         try {
             const response = await fetch(url, {
-                method:'POST', headers:{'Content-Type':mime, 'X-BizIT-Request':'1'}, body:file, signal
+                method:'POST', headers, body:file, signal
             });
             const result = await response.json().catch(() => null);
             if (response.ok && typeof result?.text === 'string') return result;
@@ -625,7 +627,16 @@ async function submitMessage(chatId, draft, signal) {
 function chatComposer(chat, {sent, preview, clearPreview, voice}) {
     const textarea = el('textarea', {placeholder:'Сообщение…','aria-label':'Сообщение',maxlength:12000});
     const lifetime = new AbortController();
-    let processing = false, sendPending = false, recording = null, failedVoice = null;
+    let processing = false, sendPending = false, recording = null, failedVoice = null, remoteAllowed = false;
+
+    function confirmMedia() {
+        if (!health?.ai_configured) {
+            setStatus('AI не подключён. PDF с текстовым слоем можно обработать локально.');
+            return false;
+        }
+        remoteAllowed ||= confirm('Отправить синтетическую запись или фото на внешнюю обработку? Используйте вымышленные данные.');
+        return remoteAllowed;
+    }
     textarea.value = chatDrafts.get(chat.id)?.text || '';
     textarea.addEventListener('input', () => {
         if (textarea.value) chatDrafts.set(chat.id, {text:textarea.value});
@@ -762,6 +773,7 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
                 setStatus('Файл пуст или больше '+limit+' МБ.');
                 return;
             }
+            if (selectedKind !== 'pdf' && !confirmMedia()) return;
             processFile(selectedKind, file, types[extension] || file.type);
         });
         return [iconButton(kind === 'photo' ? 'photo' : 'file', label, () => input.click(), 'tool', true), input];
@@ -782,6 +794,7 @@ function chatComposer(chat, {sent, preview, clearPreview, voice}) {
             setStatus('Запись недоступна в этом браузере. Можно загрузить аудиофайл.');
             return;
         }
+        if (!confirmMedia()) return;
         const session = {chunks:[]};
         failedVoice = null;
         recording = session;
@@ -1005,12 +1018,32 @@ function pilotSubmissionEditor(pilot,post) {
             ['measured_value','Полученное значение','decimal'],
             ['basis','Основание измерения',[null,'measured','simulated']],['evidence','Доказательство или описание проверки',1000]
         ],{});
+        const file = el('input',{type:'file',accept:'.pdf,.txt,application/pdf,text/plain'});
+        fieldset.append(el('label',{class:'field'},'Файл доказательства (TXT или PDF, до 2 МиБ)',file));
         form.append(fieldset);
-        return () => ({metric_index:index,...read()});
+        return {file,read:() => ({metric_index:index,...read()})};
     });
-    attachPilotSubmit(form,'Отправить на приёмку',() => post('submit',{
-        base_revision:current?.revision ?? 0,...summary(),measurements:readers.map(read => read())
-    }));
+    const fileConsent = el('input',{type:'checkbox'});
+    form.append(el('label',{class:'checkfield'},fileConsent,'Прикреплённые файлы содержат только синтетические данные.'));
+    attachPilotSubmit(form,'Отправить на приёмку',async () => {
+        const files = readers.map(reader => reader.file.files[0]);
+        const chosen = files.filter(Boolean);
+        if (chosen.length && !fileConsent.checked) throw Error('Подтвердите, что во вложениях только синтетические данные.');
+        if (chosen.reduce((total,file) => total+file.size,0)>5*1024*1024) throw Error('На одну сдачу можно приложить до 5 МиБ.');
+        const measurements = await Promise.all(readers.map(async (reader,index) => {
+            const result = reader.read();
+            const file = files[index];
+            if (!file) return result;
+            const extension = file.name.split('.').at(-1).toLowerCase();
+            if (!['pdf','txt'].includes(extension) || file.size>2*1024*1024 || !file.size)
+                throw Error('Выберите непустой TXT или PDF размером до 2 МиБ.');
+            return {...result,attachment:{
+                name:file.name,media_type:extension === 'pdf' ? 'application/pdf' : 'text/plain',
+                file_base64:await evidenceFileData(file),synthetic_ack:true,
+            }};
+        }));
+        await post('submit',{base_revision:current?.revision ?? 0,...summary(),measurements});
+    });
     return el('details',{class:'panel','data-pilot-editor':''},el('summary',{},'Сдать результат'),form);
 }
 
@@ -1042,9 +1075,10 @@ function pilotSubmissionCard(submission,metrics) {
     return panel('Сдача '+submission.revision,txt(submission.summary),
         ...submission.results.map(result => {
             const metric = metrics[result.metric_index];
+            const attachment = submission.attachments?.find(file => file.metric_index === result.metric_index);
             return panel(metric.name,txt(result.measured_value+' '+metric.unit+' · '+labels[result.basis]),
                 txt('Сравнение с целью: '+(result.passed ? 'условие выполнено' : 'условие не выполнено')),
-                txt(result.evidence));
+                txt(result.evidence),attachment ? el('a',{href:attachment.url},'Скачать доказательство: '+attachment.name) : null);
         }),
         review ? txt(({accept:'Принято',changes:'На доработку',reject:'Отклонено'})[review.decision]+': '+review.comment) : null);
 }
@@ -1248,6 +1282,10 @@ function matchCard(candidate, invite) {
         txt('Пилот от '+price(candidate.price_min_rub)+' · внедрение от '+price(candidate.implementation_min_rub)),
         txt('Старт '+days(candidate.available_days)+' · длительность '+days(candidate.delivery_days)),
         candidate.unknown.length ? txt('Уточнить: '+candidate.unknown.join(', ')) : null,
+        Object.keys(candidate.evidence_levels || {}).length
+            ? txt('Проверено экспертом: '+Object.entries(candidate.evidence_levels).map(([skill,level]) => skill+' · E'+level).join(', ')) : null,
+        candidate.pilot_outcomes && (candidate.pilot_outcomes.accepted || candidate.pilot_outcomes.rejected)
+            ? txt('Пилоты: принято '+candidate.pilot_outcomes.accepted+', отклонено '+candidate.pilot_outcomes.rejected) : null,
         explanation, invite ? btn('Пригласить',wrap(invite)) : null);
 }
 
@@ -1391,6 +1429,74 @@ function completenessCard(result) {
     return panel('Полнота заявленного профиля · '+result.filled+' из '+result.total,
         missing.length ? txt('Заполните: '+missing.join(', ')) : txt('Все разделы заполнены.'));
 }
+const EVIDENCE_KINDS = {portfolio:'Портфолио',demo:'Демонстрация',case:'Кейс с измеримым результатом'};
+
+function evidenceCard(item,...actions) {
+    const status = {pending:'На проверке',verified:'Проверено',rejected:'Отклонено'}[item.status];
+    return panel(item.title,txt(item.skill+' · '+EVIDENCE_KINDS[item.kind]+' · '+status+(item.level ? ' E'+item.level : '')),
+        txt(item.description), item.note ? txt('Решение эксперта: '+item.note) : null,
+        el('a',{href:'/api/evidence/'+encodeURIComponent(item.id)+'/file'},'Скачать материал'), ...actions);
+}
+
+function evidenceFileData(file) {
+    return new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',',2)[1]);
+        reader.onerror = () => reject(Error('Не удалось прочитать файл.'));
+        reader.readAsDataURL(file);
+    });
+}
+
+async function evidencePanel() {
+    const rows = await api('/me/evidence');
+    const form = el('form',{class:'manualform'});
+    const read = recordFields(form, [
+        ['title','Название материала',160],['skill','Навык, который подтверждает материал',160],
+        ['kind','Вид доказательства',['portfolio','demo','case']],['description','Что проверить',1000],
+        ['synthetic_ack','Материал не содержит персональных или конфиденциальных данных','bool'],
+    ],{});
+    const file = el('input',{type:'file',required:'',accept:'.pdf,.txt,application/pdf,text/plain'});
+    form.append(el('label',{class:'field'},'TXT или PDF до 2 МиБ',file));
+    let requestId = crypto.randomUUID();
+    form.addEventListener('input',() => { requestId = crypto.randomUUID(); });
+    attachPilotSubmit(form,'Отправить на проверку',async () => {
+        const values = read();
+        if (!values.synthetic_ack) throw Error('Подтвердите, что в файле нет конфиденциальных данных.');
+        const chosen = file.files[0];
+        const extension = chosen?.name.split('.').at(-1).toLowerCase();
+        if (!chosen || !['pdf','txt'].includes(extension) || chosen.size > 2*1024*1024)
+            throw Error('Загрузите TXT или PDF размером до 2 МиБ.');
+        await api('/me/evidence','POST',{...values,request_id:requestId,file_base64:await evidenceFileData(chosen),
+            media_type:extension === 'pdf' ? 'application/pdf' : 'text/plain'});
+        await render();
+    });
+    return panel('Доказательства компетенций',
+        txt('Проверенное доказательство учитывается по указанному навыку. Материалы доступны вам и назначенным экспертам.'),
+        el('details',{class:'panel'},el('summary',{},'Добавить доказательство'),form),
+        ...(rows.length ? rows.map(item => evidenceCard(item)) : [txt('Материалов пока нет.')]));
+}
+
+function expertReviewPanel() {
+    const content = el('div',{class:'entry-list'});
+    async function load(offset = 0) {
+        const queue = await api('/review/evidence?offset='+offset);
+        const cards = queue.items.map(item => {
+            const form = el('form',{class:'manualform'});
+            const read = recordFields(form,[['outcome','Решение',[null,'verified','rejected']],
+                ['note','Что просмотрено и почему принято решение',1000]],{});
+            attachPilotSubmit(form,'Сохранить проверку',async () => {
+                await api('/review/evidence/'+item.id,'POST',read());
+                await load(0);
+            });
+            return evidenceCard(item,form);
+        });
+        content.replaceChildren(...(cards.length ? cards : [txt('Материалов на проверке нет.')]));
+        if (offset > 0) content.append(btn('Предыдущие материалы',wrap(() => load(offset-20))));
+        if (queue.has_more) content.append(btn('Следующие материалы',wrap(() => load(offset+20))));
+    }
+    return panel('Экспертная проверка',btn('Показать материалы на проверке',wrap(() => load())),content);
+}
+
 const BUSINESS_FIELDS = [['company','Организация',160], ['industry','Отрасль',120]];
 async function profile(inner) {
     await refresh();
@@ -1398,6 +1504,7 @@ async function profile(inner) {
     const fields = customer ? BUSINESS_FIELDS : PROVIDER_FIELDS;
     const xp = customer ? null : await api('/me/xp');
     const telegramSection = await telegramProfile();
+    const proof = customer ? null : await evidencePanel();
     const updateProfile = async value => {
         const body = customer ? Object.fromEntries(fields.map(([key]) => [key, value[key] ?? ''])) : value;
         me = await api(customer ? '/me/business-profile' : '/me/provider-profile', 'PUT', body);
@@ -1423,7 +1530,8 @@ async function profile(inner) {
             readable(me.profile, fields), customer ? null : completenessCard(me.profile_completeness), editDetails('Редактировать профиль', me.profile, fields, updateProfile),
             el('div', {id:'profile-status', role:'status'})),
         panel(invitationTitle, ...(projects.length ? projects : [txt('Откликов и приглашений пока нет.')])),
-        customer ? null : opportunitiesPanel(), xp ? xpPanel(xp) : null, registrySearch(),
+        customer ? null : opportunitiesPanel(), proof, me.can_review_evidence ? expertReviewPanel() : null,
+        xp ? xpPanel(xp) : null, registrySearch(),
         telegramSection, btn('Выйти', wrap(logout)));
 }
 

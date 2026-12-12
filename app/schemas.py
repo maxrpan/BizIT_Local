@@ -218,12 +218,23 @@ class DealTermsUpdate(BaseModel):
 class PilotStart(StructuredEntry):
     terms_version: int=Field(ge=1,strict=True)
 
+EVIDENCE_FILE_LIMIT = 2 * 1024 * 1024
+EVIDENCE_BASE64_LIMIT = 4 * ((EVIDENCE_FILE_LIMIT + 2) // 3)
+
+
+class PilotEvidenceFile(StructuredEntry):
+    name: Label
+    media_type: Literal['text/plain','application/pdf']
+    file_base64: str=Field(min_length=1,max_length=EVIDENCE_BASE64_LIMIT)
+    synthetic_ack: Literal[True]
+
 
 class PilotMeasurement(StructuredEntry):
     metric_index: int=Field(ge=0,lt=10,strict=True)
     measured_value: float
     basis: Literal['measured','simulated']
     evidence: Description
+    attachment: PilotEvidenceFile|None = None
 
 
 class PilotSubmission(StructuredEntry):
