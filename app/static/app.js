@@ -259,7 +259,7 @@ function showDeleteChat(chat, onRemoved) {
     cancel.focus();
 }
 
-async function render() {
+async function render({showProjectNext = false} = {}) {
     const version = ++renderVersion;
     disposeComposer();
     disposeComposer = () => {};
@@ -462,7 +462,7 @@ async function render() {
         if (!current()) return;
         details.replaceChildren();
         const context = chat.context;
-        if (existing && context.passport) details.append(projectCard(existing, context, inner));
+        if (existing) details.append(projectCard(existing, context, details));
         if (chat.kind === 'scoring' && context.provider) {
             details.append(panel('Черновик профиля', readable(context.provider, PROVIDER_FIELDS),
                 draftSources(context, PROVIDER_FIELDS), completenessCard(chat.profile_completeness),
@@ -472,10 +472,12 @@ async function render() {
                 }), 'primary')));
         }
         if (chat.kind === 'diagnostic' && me.role === 'customer' && (!existing || existing.status === 'draft')) {
-            details.append(editDetails('Заполнить / уточнить задачу вручную', existing?.passport || {}, PASSPORT_FIELDS, async value => {
+            const editor = editDetails('Заполнить / уточнить задачу вручную', existing?.passport || {}, PASSPORT_FIELDS, async value => {
                 await api('/chats/'+chat.id+'/passport?version='+(existing?.version ?? 0), 'PUT', value);
                 await render();
-            }));
+            });
+            editor.setAttribute('data-passport-editor','');
+            details.append(editor);
         }
         if (chat.kind === 'scoring' && me.role === 'provider') {
             details.append(editDetails('Заполнить профиль вручную', context.provider || me.profile || {}, PROVIDER_FIELDS, async value => {
@@ -509,7 +511,13 @@ async function render() {
             } catch {}
         }, 3000);
     } else await showDetails(data.chat);
-    if (current()) scroll();
+    if (current()) {
+        const nextStep = showProjectNext && details.querySelector('[data-project-next]');
+        if (nextStep) {
+            nextStep.scrollIntoView({block:'center'});
+            nextStep.focus({preventScroll:true});
+        } else scroll();
+    }
 }
 const PASSPORT_FIELDS=[['industry','Отрасль'],['process','Текущий процесс'],['pain','Проблема'],['baseline','Исходные показатели'],['goal','Цель'],['kpi','KPI (по одному на строку)','list'],['data','Данные'],['constraints','Ограничения'],['budget_rub','Бюджет пилота, ₽','number'],['deadline_days','Срок, дней','number'],['skills','Компетенции (по одной на строку)','list'],['hypotheses','Гипотезы (по одной на строку)','list'],['route','Маршрут',['unknown','buy','adapt','build','non_ai']]];
 const PROVIDER_FIELDS=[['company','Название компании / команды'],['kind','Тип',['company','individual','talent']],['skills','Навыки (по одному на строку)','list'],['industries','Отрасли (по одной на строку)','list'],['products','Продукты (по одному на строку)','list'],['evidence','Портфолио (по одной записи на строку)','list'],['limitations','Ограничения'],['price_min_rub','Пилот от, ₽','number'],['available_days','Старт через дней','number'],['free_poc','Добровольно готов к бесплатному PoC','bool']];
@@ -1102,10 +1110,33 @@ function projectCard(project, context, inner) {
             el('details', {}, el('summary', {}, 'Версия '+version.version), readable(version.passport, PASSPORT_FIELDS))));
         if (!versions.length) historyList.append(txt('Подтверждённых версий пока нет.'));
     }));
-    const confirm = btn('Подтвердить задачу', wrap(async () => {
-        await api(endpoint+'/confirm?version='+project.version, 'POST');
-        await render();
-    }), 'primary');
+    const confirmationError = el('p',{class:'error',role:'alert'});
+    confirmationError.hidden = true;
+    const gaps = project.confirmation_gaps || [];
+    const conflict = Object.keys(context.conflicts || {}).length > 0;
+    const guidance = draft && (gaps.length || conflict) ? el('div',{},
+        gaps.length ? txt('Для подтверждения заполните: '+gaps.join(', ')+'.') : null,
+        conflict ? txt('Уточните противоречия и сохраните паспорт вручную.') : null,
+        btn('Дополнить паспорт',() => {
+            const editor = inner.querySelector('[data-passport-editor]');
+            if (!editor) return;
+            editor.open = true;
+            editor.scrollIntoView({block:'start'});
+            editor.querySelector('summary').focus({preventScroll:true});
+        })) : null;
+    const confirm = btn('Подтвердить задачу', async () => {
+        confirm.disabled = true;
+        confirmationError.hidden = true;
+        try {
+            await api(endpoint+'/confirm?version='+project.version, 'POST');
+            await render({showProjectNext:true});
+        } catch (error) {
+            confirmationError.textContent = error.message;
+            confirmationError.hidden = false;
+        } finally {
+            confirm.disabled = false;
+        }
+    }, 'primary');
     const revise = btn('Начать новую редакцию', wrap(async () => {
         if (!window.confirm('Открыть черновик? Подбор снова станет доступен после подтверждения.')) return;
         await api(endpoint+'/revise', 'POST', {version:project.version});
@@ -1114,6 +1145,8 @@ function projectCard(project, context, inner) {
     const priority = el('select', {'aria-label':'Приоритет подбора'},
         ...Object.entries({balanced:'Баланс',price:'Цена',experience:'Опыт',speed:'Скорость'})
             .map(([value,label]) => el('option',{value},label)));
+    const matchResults = el('div');
+    matchResults.hidden = true;
     const match = btn('Подобрать исполнителей', wrap(async () => {
         match.disabled = true;
         const selected = priority.value;
@@ -1134,15 +1167,17 @@ function projectCard(project, context, inner) {
                 result.registry_candidates.length ? panel('Упоминания в региональном реестре',
                     txt('Карточки из источников. Условия работы, доступность и цены неизвестны.'),
                     ...result.registry_candidates.map(registryCard)) : null);
-            inner.querySelector('[data-match-results]')?.remove();
-            view.setAttribute('data-match-results','');
-            inner.insertBefore(view,inner.querySelector('.composer'));
+            matchResults.replaceChildren(view);
+            matchResults.hidden = false;
+            matchResults.scrollIntoView({block:'nearest'});
         } finally {
             match.disabled = false;
         }
     }), 'primary');
+    match.setAttribute('data-project-next','');
     return panel('Задача', txt('Версия '+project.version+' · '+(draft ? 'Черновик' : 'Подтверждена')),
-        details, el('div', {class:'row'}, draft ? confirm : [priority, match, revise], history), historyList,
+        details, guidance, confirmationError, el('div', {class:'row'}, draft ? confirm : [priority, match, revise], history), historyList,
+        matchResults,
         draft ? null : publicationControls(project), draft ? null : invoicePilotControls(project,context));
 }
 

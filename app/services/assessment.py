@@ -1,5 +1,7 @@
 def passport_gaps(passport):
-    missing = [field for field in ('industry', 'process', 'pain', 'goal', 'skills') if not passport.get(field)]
+    required = {'industry':'отрасль','process':'текущий процесс','pain':'проблема','goal':'цель','skills':'компетенции'}
+    missing = [label for field,label in required.items()
+               if not passport.get(field) or (isinstance(passport[field],str) and not passport[field].strip())]
     if not (passport.get('kpi') or passport.get('metrics')):
         missing.append('KPI')
     for metric in passport.get('metrics', []):

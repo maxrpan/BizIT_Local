@@ -361,12 +361,16 @@ def test_structured_passport_acceptance_and_provider_completeness():
         blocked = customer.post(endpoint+'/confirm', headers=H)
         assert blocked.status_code == 422
         assert all(text in blocked.json()['detail'] for text in ('метод измерения','источник данных','критерий приёмки'))
+        assert customer.get('/api/projects').json()[0]['confirmation_gaps'] == project['confirmation_gaps']
+        assert all(text in ' '.join(project['confirmation_gaps'])
+                   for text in ('метод измерения','источник данных','критерий приёмки'))
         body['metrics'][0].update(method='Сверка с оригиналом',source='10 тестовых файлов')
         body['requirements'][0].update(capability=None, minimum_level=None)
         body['requirements'][0]['acceptance'] = 'CSV содержит все 10 строк'
         project = customer.put(path, json=body, headers=H).json()
         confirmed = customer.post(endpoint+f"/confirm?version={project['version']}", headers=H)
         assert confirmed.status_code == 200
+        assert confirmed.json()['confirmation_gaps'] == []
         assert confirmed.json()['passport']['metrics'][0]['target'] == 0
         assert customer.get(endpoint+'/versions').json()[0]['passport']['requirements'] == body['requirements']
 

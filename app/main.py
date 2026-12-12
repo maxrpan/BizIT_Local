@@ -156,7 +156,9 @@ def chat_out(c):
     if c.kind == 'scoring':
         data['profile_completeness'] = assessment.provider_completeness(c.context.get('provider', {}))
     return data
-def project_out(p): return {'id':p.id,'chat_id':p.chat_id,'passport':p.passport,'version':p.version,'status':p.status}
+def project_out(p):
+    return {'id':p.id,'chat_id':p.chat_id,'passport':p.passport,'version':p.version,'status':p.status,
+            'confirmation_gaps':assessment.passport_gaps(p.passport) if p.status == 'draft' else []}
 
 def publication_out(publication, project):
     preview = {key: project.passport.get(key) for key in ('industry','skills','budget_rub','deadline_days')}
