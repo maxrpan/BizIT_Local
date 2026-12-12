@@ -88,33 +88,19 @@ def test_unconfigured_ai():
             assert db.scalar(select(AIUsage).where(AIUsage.user_id == user['id'])) is None
 
 
-def test_ai_quota_reserves_last_call_across_chats(monkeypatch):
-    monkeypatch.setattr(config, 'AI_DAILY_CALL_LIMIT', 1)
-    started, release = Event(), Event()
+def test_ai_requests_continue_after_previous_daily_threshold(monkeypatch):
+    async def answer(kind, context, history, text):
+        return AIResponse(reply='Получено'), {}
 
-    async def unavailable_model(kind, context, history, text):
-        started.set()
-        assert await to_thread(release.wait, 5)
-        raise llm.LLMError('Upstream unavailable')
-
-    mock_model(monkeypatch, unavailable_model)
-    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+    mock_model(monkeypatch, answer)
+    with TestClient(app) as client:
         user, *_ = create(client, 'customer')
-        paths = []
-        for _ in range(2):
-            cid = client.post('/api/chats', headers=H).json()['id']
-            paths.append(f'/api/chats/{cid}/messages')
-        first = pool.submit(client.post, paths[0], json={'text':'first'}, headers=H)
-        try:
-            assert started.wait(5)
-            assert client.post(paths[1], json={'text':'second'}, headers=H).status_code == 429
-        finally:
-            release.set()
-        assert first.result(timeout=5).status_code == 503
-        assert client.post(paths[1], json={'text':'retry'}, headers=H).status_code == 429
         with SessionLocal() as db:
-            calls = db.scalars(select(AIUsage).where(AIUsage.user_id == user['id'])).all()
-            assert [call.status for call in calls] == ['error']
+            db.add_all(AIUsage(user_id=user['id'], model=config.POLZA_MODEL, status='ok') for _ in range(120))
+            db.commit()
+        cid = client.post('/api/chats', headers=H).json()['id']
+        assert client.post(f'/api/chats/{cid}/messages', json={'text':'Тест'}, headers=H).status_code == 200
+
 
 def test_role_profiles_are_private_and_survive_switch_and_login():
     with TestClient(app) as client, TestClient(app) as other:
@@ -798,7 +784,7 @@ def test_pdf_extraction_is_local_and_does_not_send_message(monkeypatch):
             assert db.scalar(select(AIUsage).where(AIUsage.user_id == user['id'])) is None
 
 
-def test_photo_and_voice_preview_share_quota_without_sending(monkeypatch):
+def test_photo_and_voice_preview_without_sending(monkeypatch):
     import base64
     import io
     import json
@@ -807,7 +793,6 @@ def test_photo_and_voice_preview_share_quota_without_sending(monkeypatch):
     from PIL import Image
     from app.services import chat_files
 
-    monkeypatch.setattr(config,'AI_DAILY_CALL_LIMIT',3)
     monkeypatch.setattr(config,'POLZA_API_KEY','synthetic-test-key')
     monkeypatch.setattr(config,'AI_SYNTHETIC_ONLY_ACK',True)
     picture = io.BytesIO()
@@ -859,8 +844,8 @@ def test_photo_and_voice_preview_share_quota_without_sending(monkeypatch):
 
         monkeypatch.setattr(llm,'respond',answer)
         assert client.post(f'/api/chats/{cid}/messages',json={'text':'Edited synthetic transcription'},headers=H).status_code == 200
-        assert client.post(endpoint,content=audio.getvalue(),headers=voice_headers).status_code == 429
-        assert len(calls) == 2
+        assert client.post(endpoint,content=audio.getvalue(),headers=voice_headers).status_code == 200
+        assert len(calls) == 3
         assert client.get(f'/api/chats/{cid}/messages').json()['messages'][0]['text'] == 'Edited synthetic transcription'
         with SessionLocal() as db:
             assert {item.model for item in db.scalars(select(AIUsage).where(AIUsage.user_id == user['id']))} == {

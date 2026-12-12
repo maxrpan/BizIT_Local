@@ -268,11 +268,6 @@ def lock_member(db, user, cid):
 def charge_ai_call(db, user, model):
     if not llm.configured():
         raise HTTPException(503, 'AI не подключён. Проверьте локальные настройки.')
-    count = db.scalar(select(func.count()).select_from(m.AIUsage).where(
-        m.AIUsage.user_id == user.id, m.AIUsage.created_at >= m.now() - timedelta(days=1)
-    ))
-    if count >= config.AI_DAILY_CALL_LIMIT:
-        raise HTTPException(429, 'Достигнут лимит AI-запросов за последние 24 часа')
     usage = m.AIUsage(user_id=user.id, model=model, status='pending')
     db.add(usage)
     return usage

@@ -7,7 +7,6 @@ os.environ['COOKIE_SECURE']='false'
 os.environ['POLZA_API_KEY']=''
 os.environ['AI_SYNTHETIC_ONLY_ACK']='false'
 os.environ['BIZIT_LOCAL_DEMO']='false'
-os.environ['AI_DAILY_CALL_LIMIT']='30'
 os.environ['POLZA_PROVIDER_ORDER']=''
 os.environ['APP_ENV']='development'
 

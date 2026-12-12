@@ -49,7 +49,6 @@ def test_send_retries_and_reads_committed_reply_without_regeneration(monkeypatch
         assert client.get(path+'/messages').json()['messages'] == []
         second = client.post(path+'/messages', **payload)
         assert second.is_success
-        monkeypatch.setattr(config, 'AI_DAILY_CALL_LIMIT', 0)
         replay = client.post(path+'/messages', **payload)
         assert replay.json()['messages'] == second.json()['messages']
         assert client.post(path+'/messages', headers=H, json={**draft, 'text':'Изменённый текст'}).status_code == 409

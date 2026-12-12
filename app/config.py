@@ -10,7 +10,6 @@ POLZA_TRANSCRIPTION_MODEL = os.getenv('POLZA_TRANSCRIPTION_MODEL', 'openai/whisp
 POLZA_API_KEY = os.getenv('POLZA_API_KEY', '')
 AI_SYNTHETIC_ONLY_ACK = os.getenv('AI_SYNTHETIC_ONLY_ACK', 'false').lower() == 'true'
 POLZA_PROVIDER_ORDER = [x.strip() for x in os.getenv('POLZA_PROVIDER_ORDER', '').split(',') if x.strip()]
-AI_DAILY_CALL_LIMIT = int(os.getenv('AI_DAILY_CALL_LIMIT', '30'))
 EVIDENCE_REVIEWER_EMAILS = frozenset(
     email.strip().casefold() for email in os.getenv('EVIDENCE_REVIEWER_EMAILS', '').split(',') if email.strip()
 )
